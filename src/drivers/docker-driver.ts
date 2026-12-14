@@ -53,6 +53,8 @@ export interface DockerDriverOptions extends MountPolicy {
   /** Docker network the session's containers attach to, resolved by the overlay. */
   networkArgsFor?: (spec: SessionSpec) => string[];
   reconcileNetworkAccess?: (access: NetworkAccessIntent) => void;
+  /** NANOCLAW_ROOTLESS: sessions run as container uid 0, so refuse a daemon that is not rootless. */
+  requireRootless?: boolean;
 }
 
 /** Watch reconnection: bounded backoff, never give up (see `watchSessions`). */
@@ -100,6 +102,7 @@ export class DockerSessionDriver implements SessionDriver {
 
   async ensureReady(): Promise<void> {
     ensureDockerRunning(this.#cli);
+    if (this.opts.requireRootless) assertRootlessDaemon(this.#cli);
   }
 
   async reconcileNetworkAccess(access: NetworkAccessIntent): Promise<void> {
@@ -861,6 +864,22 @@ export function ensureDockerRunning(cli: Cli = realCli('docker')): void {
     console.error('╚════════════════════════════════════════════════════════════════╝\n');
     throw new Error('Container runtime is required but failed to start', { cause: err });
   }
+}
+
+/**
+ * Under NANOCLAW_ROOTLESS the agent runs as container uid 0 with IS_SANDBOX=1.
+ * That is only safe when uid 0 maps to the unprivileged daemon owner; on a
+ * rootful daemon it is real host root. Fail closed unless the daemon says it
+ * is rootless.
+ */
+export function assertRootlessDaemon(cli: Cli = realCli('docker')): void {
+  const options = cli.run(['info', '--format', '{{json .SecurityOptions}}'], { timeoutMs: 10_000 });
+  if (/\bname=rootless\b/.test(options)) return;
+  log.error('NANOCLAW_ROOTLESS is set but the Docker daemon is not rootless', { securityOptions: options.trim() });
+  throw new Error(
+    'NANOCLAW_ROOTLESS=true requires a rootless Docker daemon, but this one is not (check DOCKER_HOST). ' +
+      'Refusing to run agents as uid 0 on a rootful daemon.',
+  );
 }
 
 export type { ContainerSpec };

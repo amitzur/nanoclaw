@@ -12,6 +12,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 import {
   DockerSessionDriver,
+  assertRootlessDaemon,
   auxiliaryNetworkArgs,
   dockerEventToSessionEvent,
   ensureDockerRunning,
@@ -734,6 +735,33 @@ describe('ensureDockerRunning', () => {
     cli.responses = [{ match: /^info$/, throws: new Error('Cannot connect to the Docker daemon') }];
     expect(() => ensureDockerRunning(cli)).toThrow('Container runtime is required but failed to start');
     expect(log.error).toHaveBeenCalled();
+  });
+});
+
+describe('assertRootlessDaemon', () => {
+  it('passes when the daemon reports name=rootless', () => {
+    cli.responses = [
+      { match: /^info --format/, output: '["name=seccomp,profile=builtin","name=rootless","name=cgroupns"]' },
+    ];
+    expect(() => assertRootlessDaemon(cli)).not.toThrow();
+  });
+
+  it('fails closed on a rootful daemon', () => {
+    cli.responses = [{ match: /^info --format/, output: '["name=seccomp,profile=builtin","name=cgroupns"]' }];
+    expect(() => assertRootlessDaemon(cli)).toThrow('requires a rootless Docker daemon');
+  });
+
+  it('fails closed when the daemon cannot be asked', () => {
+    cli.responses = [{ match: /^info --format/, throws: new Error('Cannot connect to the Docker daemon') }];
+    expect(() => assertRootlessDaemon(cli)).toThrow();
+  });
+
+  it('runs from ensureReady only when the driver requires rootless', async () => {
+    cli.responses = [{ match: /^info --format/, output: '["name=seccomp,profile=builtin"]' }];
+    await expect(driver().ensureReady()).resolves.toBeUndefined();
+    await expect(
+      new DockerSessionDriver({ ...FIXTURE_POLICY, cli, requireRootless: true }).ensureReady(),
+    ).rejects.toThrow('requires a rootless Docker daemon');
   });
 });
 

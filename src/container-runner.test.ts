@@ -34,7 +34,18 @@ vi.mock('./log.js', () => ({
   log: { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn(), fatal: vi.fn() },
 }));
 
-afterEach(() => resetGatewayProvider());
+const configFlags = vi.hoisted(() => ({ rootless: false }));
+vi.mock('./config.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('./config.js')>()),
+  get ROOTLESS() {
+    return configFlags.rootless;
+  },
+}));
+
+afterEach(() => {
+  resetGatewayProvider();
+  configFlags.rootless = false;
+});
 
 describe('resolveProviderName', () => {
   it('prefers session over container config', () => {
@@ -339,6 +350,27 @@ describe('composeSessionSpec', () => {
     } finally {
       getuid.mockRestore();
     }
+  });
+
+  it('runs as container root under rootless Docker, whatever the host uid', () => {
+    // Under a rootless daemon container uid 0 is the unprivileged host user and
+    // the only uid that owns the bind mounts; the host uid would land on a
+    // subuid and see them as root:root.
+    configFlags.rootless = true;
+    const getuid = vi.spyOn(process, 'getuid').mockReturnValue(1001);
+    try {
+      const spec = compose();
+      expect(spec.runAs).toEqual({ uid: 0, gid: 0 });
+      expect(spec.containers[0].env.HOME).toBe('/home/node');
+      expect(spec.containers[0].env.IS_SANDBOX).toBe('1');
+    } finally {
+      getuid.mockRestore();
+    }
+  });
+
+  it('does not mark the session as sandboxed outside rootless', () => {
+    const spec = compose();
+    expect(spec.containers[0].env.IS_SANDBOX).toBeUndefined();
   });
 
   it('leaves cpu and memory unset by default (unbounded, as today)', () => {
