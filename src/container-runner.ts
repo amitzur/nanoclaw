@@ -1285,14 +1285,23 @@ export function composeSessionSpec(input: ComposeSessionSpecInput): SessionSpec 
   // image, so it is writable by any uid under both drivers.
   // Rootless Docker is the one exception to non-root: container uid 0 *is* the
   // unprivileged host user there (capabilities stay dropped), and it is the
-  // only uid that owns the bind mounts. Claude Code refuses to bypass
-  // permissions as root unless IS_SANDBOX says it is sandboxed.
+  // only uid that owns the bind mounts.
   const runAs = ROOTLESS
     ? { uid: 0, gid: 0 }
     : hostUid != null && hostUid !== 0
       ? { uid: hostUid, gid: hostGid ?? hostUid }
       : undefined;
   if (runAs) env.HOME = '/home/node';
+  // IS_SANDBOX is read by Claude Code, not NanoClaw. The agent runner always
+  // uses bypassPermissions (agent-runner providers/claude-config.ts), and
+  // Claude Code exits at startup when that mode runs as uid 0 unless
+  // IS_SANDBOX=1. So without it every rootless session dies immediately.
+  // It grants nothing by itself: it is our assertion that this root is
+  // sandboxed, which holds only because uid 0 maps to the unprivileged tenant
+  // user. The driver verifies that at startup (assertRootlessDaemon) and
+  // refuses a rootful daemon, so the assertion is never made on real root.
+  // Side effect: Claude Code also takes a different retry path on repeated
+  // 529 overload errors when it is set.
   if (ROOTLESS) env.IS_SANDBOX = '1';
 
   const agent: ContainerSpec = {
