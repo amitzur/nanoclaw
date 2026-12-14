@@ -143,7 +143,6 @@ export interface TrackedQuestion {
   messageId?: string;
   /** Poll encryption secret, when the question went out as a native poll. */
   pollSecret?: Uint8Array;
-  createdAt: number;
 }
 
 /** WhatsApp caps poll titles; longer questions go out as a detail message first. */
@@ -334,7 +333,7 @@ export function resolveQuestionReply(
       return { kind: 'answer', questionId: id, value: option.value, label: option.selectedLabel, tracked: true };
     }
     const key = commandKey(cmd);
-    if (id.startsWith('appr-') && (key === '/approve' || key === '/reject')) {
+    if (/^(appr|ga)-/.test(id) && (key === '/approve' || key === '/reject')) {
       const value = key.slice(1);
       const label = value === 'approve' ? '✅ Approved' : '❌ Rejected';
       return { kind: 'answer', questionId: id, value, label, tracked: false };
@@ -641,12 +640,6 @@ function buildMediaMessage(data: Buffer, filename: string, ext: string, caption?
   return { document: data, fileName: filename, caption, mimetype: 'application/octet-stream' };
 }
 
-/**
- * Shared vs dedicated number mode. Only an explicit ASSISTANT_HAS_OWN_NUMBER=true
- * means the bot has its own number (dedicated); anything else — absent, empty,
- * 'false', any other string — means the bot rides the operator's personal
- * number (shared). Exported for unit testing the truth table.
- */
 const PICTOGRAPHIC = /\p{Extended_Pictographic}/u;
 
 /**
@@ -671,14 +664,6 @@ export function resolveReactionEmoji(input: string): string | undefined {
 }
 
 /**
- * Build the key a reaction targets. WhatsApp matches a reaction to its
- * message by the full key — in groups that includes the original sender
- * (`participant`), without which the reaction is silently dropped. Inbound
- * messages are reacted to with the key exactly as received; anything not
- * in the inbound cache (older than the cache, or sent before a restart)
- * falls back to a DM-shaped key.
- */
-/**
  * Recover the WhatsApp message id from the id `add_reaction` hands over. The
  * router namespaces inbound ids per agent (`<waId>:<agentGroupId>`, see
  * messageIdForAgent in src/router.ts) and the agent-runner passes that
@@ -689,6 +674,14 @@ export function stripAgentNamespace(messageId: string): string {
   return messageId.replace(/:ag-[^:]+$/, '');
 }
 
+/**
+ * Build the key a reaction targets. WhatsApp matches a reaction to its
+ * message by the full key — in groups that includes the original sender
+ * (`participant`), without which the reaction is silently dropped. Inbound
+ * messages are reacted to with the key exactly as received; anything not
+ * in the inbound cache (older than the cache, or sent before a restart)
+ * falls back to a DM-shaped key.
+ */
 export function buildReactionKey(
   platformId: string,
   messageId: string,
@@ -706,6 +699,12 @@ export function buildReactionKey(
   return { remoteJid: platformId, id: messageId, fromMe: sentByBot };
 }
 
+/**
+ * Shared vs dedicated number mode. Only an explicit ASSISTANT_HAS_OWN_NUMBER=true
+ * means the bot has its own number (dedicated); anything else — absent, empty,
+ * 'false', any other string — means the bot rides the operator's personal
+ * number (shared). Exported for unit testing the truth table.
+ */
 export function resolveSharedMode(assistantHasOwnNumber: string | undefined): boolean {
   return assistantHasOwnNumber !== 'true';
 }
@@ -1438,10 +1437,11 @@ registerChannelAdapter('whatsapp', {
           // or a send failure) and still resolve a poll-delivered question.
           let msgId: string | undefined;
           let pollSecret: Uint8Array | undefined;
+          let preambleSent = false;
           const poll = connected ? buildQuestionPoll(questionId, title, question, options) : null;
           if (poll) {
             try {
-              if (poll.preamble) await sendRawMessage(platformId, poll.preamble);
+              if (poll.preamble) preambleSent = !!(await sendRawMessage(platformId, poll.preamble));
               const secret = crypto.randomBytes(32);
               const sent = await sock.sendMessage(platformId, {
                 poll: { name: poll.name, values: poll.values, selectableCount: 1, messageSecret: secret },
@@ -1455,8 +1455,12 @@ registerChannelAdapter('whatsapp', {
               log.warn('Failed to send question poll — falling back to text', { questionId, err });
             }
           }
+          // A preamble that already went out carries the question; don't repeat it.
           if (!msgId)
-            msgId = await sendRawMessage(platformId, renderQuestionText(questionId, title, question, options));
+            msgId = await sendRawMessage(
+              platformId,
+              renderQuestionText(questionId, title, preambleSent ? '' : question, options),
+            );
           // Track even when queued offline (no msgId yet): `/cmd <id>` and
           // bare commands still resolve it; only quoting and votes need the id.
           pendingQuestions.set(questionId, {
@@ -1466,7 +1470,6 @@ registerChannelAdapter('whatsapp', {
             options,
             messageId: msgId,
             pollSecret,
-            createdAt: Date.now(),
           });
           if (pendingQuestions.size > PENDING_QUESTIONS_MAX) {
             const oldest = pendingQuestions.keys().next().value!;

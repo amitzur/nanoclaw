@@ -291,8 +291,9 @@ export async function requestApproval(opts: RequestApprovalOptions): Promise<voi
 
   const adapter = getDeliveryAdapter();
   if (adapter) {
+    let messageId: string | undefined;
     try {
-      const messageId = await adapter.deliver(
+      messageId = await adapter.deliver(
         target.messagingGroup.channel_type,
         target.messagingGroup.platform_id,
         approvalCardThread(session, target.messagingGroup),
@@ -307,7 +308,6 @@ export async function requestApproval(opts: RequestApprovalOptions): Promise<voi
         undefined,
         target.messagingGroup.instance,
       );
-      if (messageId) await bindPendingApprovalMessage(approvalId, messageId);
     } catch (err) {
       log.error('Failed to deliver approval card', { action, approvalId, err });
       // The single delivery target never saw the card — remove the row so it
@@ -320,6 +320,13 @@ export async function requestApproval(opts: RequestApprovalOptions): Promise<voi
           : `could not deliver approval request to ${target.userId}.`;
       await notifyAgent(session, `${action} failed: ${reason}`);
       return;
+    }
+    // Outside the try: the card was delivered, so a failed bind must not delete
+    // its row. Unbound, the approval still resolves by `/approve <id>`.
+    if (messageId) {
+      await bindPendingApprovalMessage(approvalId, messageId).catch((err) =>
+        log.warn('Failed to bind approval card message', { approvalId, err }),
+      );
     }
   }
 
