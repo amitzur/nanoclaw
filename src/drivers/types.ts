@@ -20,16 +20,13 @@ export interface SessionKey {
  * Not a union, for the same reason `DriverKind` is not: this tree composes
  * `['agent']` and must not enumerate roles it does not ship. An overlay that
  * composes auxiliary containers (a per-session proxy, say) brings its own role
- * names; the seam's rules key only on 'agent' — the one required role.
+ * names; the seam's rules key only on 'agent' — the one required role — and,
+ * for install-wide sweeps, on `GATEWAY_ROLE`.
  */
 export type ContainerRole = string;
 
 export type MountClass =
-  | 'group-state'
-  | 'install-surface'
-  | 'identity-material'
-  | 'gateway-trust'
-  | 'allowlisted-extra';
+  'group-state' | 'install-surface' | 'identity-material' | 'gateway-trust' | 'allowlisted-extra';
 
 export interface MountSpec {
   /**
@@ -258,6 +255,9 @@ export interface SessionHandle {
   execSpec(command: string[]): SessionExecSpec;
 }
 
+/** Outcome of reconciling an adopted session's network; see `reconcileNetworkAccess`. */
+export type NetworkReconcile = 'kept' | 'restart';
+
 export interface DriverCapabilities {
   isolationTiers: ('container' | 'vm')[];
   admissionEnforced: boolean;
@@ -307,8 +307,12 @@ export interface SessionDriver {
   capabilities(): DriverCapabilities;
   /** Fatal-at-startup reachability check. Agents cannot run without a runtime. */
   ensureReady?(): Promise<void>;
-  /** Restore gateway network realization when adopting an existing session. */
-  reconcileNetworkAccess?(access: NetworkAccessIntent): Promise<void>;
+  /**
+   * Restore gateway network realization when adopting an existing session.
+   * 'restart' means the runtime is not on the network a new session would get
+   * (the policy changed while it ran); core stops it so the next wake respawns.
+   */
+  reconcileNetworkAccess?(access: NetworkAccessIntent, handle: SessionHandle): Promise<NetworkReconcile | void>;
   /** Allocate everything, start nothing. Idempotent on key: an existing live session returns its handle. */
   prepare(spec: SessionSpec): Promise<SessionHandle>;
   /**
@@ -344,6 +348,18 @@ export const LABELS = {
   session: 'nanoclaw-session',
   role: 'nanoclaw-role',
 } as const;
+
+/** Role a gateway skill stamps on the session-less containers it owns (docs/gateway-seam.md). */
+export const GATEWAY_ROLE = 'gateway';
+
+/**
+ * A session-less `GATEWAY_ROLE` container is a gateway's own long-lived
+ * container. Install-wide sweeps (residue reaping, update drain) leave it
+ * alone: only the gateway's setup recreates it.
+ */
+export function isGatewayOwned(sessionId: string | undefined, role: string | undefined): boolean {
+  return !sessionId && role === GATEWAY_ROLE;
+}
 
 /**
  * The group-folder label (D9). Deliberately NOT part of `LABELS`: adoption
@@ -442,7 +458,6 @@ export function validateSpec(spec: SessionSpec, policy: MountPolicy, capabilitie
     // to an ambiguous target.
     throw specInvalid('spec must carry exactly one agent container');
   }
-  const pluginsRoot = stampedPluginsRoot(spec, policy);
   for (const container of spec.containers) {
     const seenTargets = new Set<string>();
     for (const mount of container.mounts) {
@@ -466,9 +481,7 @@ export function validateSpec(spec: SessionSpec, policy: MountPolicy, capabilitie
         throw specInvalid(`duplicate containerPath ${mount.containerPath} on ${container.role}`);
       }
       seenTargets.add(mount.containerPath);
-      const required =
-        classRequiredByPath(mount.hostPath, policy) ??
-        (pluginsRoot && underRoot(mount.hostPath, pluginsRoot) ? 'install-surface' : null);
+      const required = requiredMountClass(mount.hostPath, spec, policy);
       if (required && mount.class !== required) {
         // Where a file lives decides what it IS, so the class is not the
         // composer's to choose for these roots. Without this the taxonomy is
@@ -591,6 +604,23 @@ export function classRequiredByPath(hostPath: string, policy: MountPolicy): Moun
 }
 
 /**
+ * The class a mount at this path must carry in this session, or null when it is
+ * the composer's choice. The one rule `validateSpec` enforces, exported so a mount
+ * can be refused when it is added instead of at every start.
+ */
+export function requiredMountClass(
+  hostPath: string,
+  spec: Pick<SessionSpec, 'labels'>,
+  policy: MountPolicy,
+): MountClass | null {
+  const pluginsRoot = stampedPluginsRoot(spec, policy);
+  return (
+    classRequiredByPath(hostPath, policy) ??
+    (pluginsRoot && underRoot(hostPath, pluginsRoot) ? 'install-surface' : null)
+  );
+}
+
+/**
  * `groups/<folder>/plugins` — the one install surface that does not live under
  * an install root.
  *
@@ -617,7 +647,7 @@ export function classRequiredByPath(hostPath: string, policy: MountPolicy): Moun
  * gets no plugins root, and a `groups/<folder>/plugins` mount on it is judged by
  * the ordinary class rules.
  */
-export function stampedPluginsRoot(spec: SessionSpec, policy: MountPolicy): string | null {
+export function stampedPluginsRoot(spec: Pick<SessionSpec, 'labels'>, policy: MountPolicy): string | null {
   const folder = spec.labels[GROUP_FOLDER_LABEL];
   if (!folder || !labelValueLegal(folder)) return null;
   return `${policy.groupsRoot}/${folder}/plugins`;
