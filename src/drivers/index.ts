@@ -39,7 +39,7 @@
 import os from 'os';
 import path from 'path';
 
-import { DATA_DIR, GROUPS_DIR } from '../config.js';
+import { DATA_DIR, GROUPS_DIR, ROOTLESS } from '../config.js';
 import { EGRESS_NETWORK, egressNetworkArgs, ensureEgressNetwork } from '../egress-lockdown.js';
 import { readEnvFile } from '../env.js';
 import { log } from '../log.js';
@@ -92,6 +92,7 @@ registerSessionDriver(
     new DockerSessionDriver({
       ...policy,
       networkArgsFor: dockerNetworkArgs,
+      requireRootless: ROOTLESS,
       reconcileNetworkAccess: (access) => {
         if (access.target.kind !== 'session-container') ensureEgressNetwork(access);
       },
