@@ -15,6 +15,7 @@ function fixture(env?: string): string {
 afterEach(() => {
   roots.splice(0).forEach((root) => fs.rmSync(root, { recursive: true, force: true }));
   vi.unstubAllGlobals();
+  vi.unstubAllEnvs();
 });
 it.each(['http://127.0.0.1:1', 'http://127.0.0.1:1/v1', '"https://vault.example.test/v1"'])(
   'detects configured OneCLI without contacting %s',
@@ -39,6 +40,9 @@ const DETECTOR_SUBPROCESS_TIMEOUT_MS = 30_000;
 it(
   'resolves an unstamped offline legacy install through the actual detector',
   () => {
+    // The probe root has no patchedDependencies while the symlinked install does
+    // (the fork's dashboard patch); without this pnpm purges the shared node_modules.
+    vi.stubEnv('pnpm_config_verify_deps_before_run', 'false');
     const root = fixture('ONECLI_URL=http://127.0.0.1:1\n');
     fs.symlinkSync(path.resolve('node_modules'), path.join(root, 'node_modules'));
     fs.writeFileSync(path.join(root, 'package.json'), '{"type":"module"}');
