@@ -19,6 +19,7 @@ const envConfig = readEnvFile([
   'NANOCLAW_EGRESS_LOCKDOWN',
   'NANOCLAW_EGRESS_NETWORK',
   'WEBHOOK_PORT',
+  'NANOCLAW_ROOTLESS',
 ]);
 
 /**
@@ -106,6 +107,11 @@ export const CONTAINER_PIDS_LIMIT = process.env.CONTAINER_PIDS_LIMIT ?? envConfi
 export const EGRESS_LOCKDOWN = (process.env.NANOCLAW_EGRESS_LOCKDOWN || envConfig.NANOCLAW_EGRESS_LOCKDOWN) === 'true';
 export const EGRESS_NETWORK =
   process.env.NANOCLAW_EGRESS_NETWORK || envConfig.NANOCLAW_EGRESS_NETWORK || 'nanoclaw-egress';
+
+// Rootless Docker: container uid 0 maps to the unprivileged host user that owns
+// the daemon, while any other container uid lands on a subuid that sees the
+// host bind mounts as root:root. Consumed by src/container-runner.ts.
+export const ROOTLESS = (process.env.NANOCLAW_ROOTLESS || envConfig.NANOCLAW_ROOTLESS) === 'true';
 
 // Resolve when the listener starts so a late process override still wins.
 export function getWebhookPort(): number {
