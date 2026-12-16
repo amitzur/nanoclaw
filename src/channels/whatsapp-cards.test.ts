@@ -1,7 +1,7 @@
 import crypto from 'crypto';
 
 import { proto } from '@whiskeysockets/baileys';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
 import { normalizeOptions } from './ask-question.js';
 import {
@@ -12,6 +12,7 @@ import {
   renderCardText,
   renderQuestionText,
   resolveQuestionReply,
+  settleAnswer,
   type TrackedQuestion,
 } from './whatsapp.js';
 
@@ -24,7 +25,7 @@ const APPROVAL_OPTIONS = normalizeOptions([
 const CHAT = '972500000000@s.whatsapp.net';
 
 function approval(id: string, messageId?: string, chatJid = CHAT): TrackedQuestion {
-  return { questionId: id, chatJid, title: `Title ${id}`, options: APPROVAL_OPTIONS, messageId, createdAt: 0 };
+  return { questionId: id, chatJid, title: `Title ${id}`, options: APPROVAL_OPTIONS, messageId };
 }
 
 describe('renderCardText', () => {
@@ -91,6 +92,11 @@ describe('resolveQuestionReply', () => {
   it('forwards an untracked approval id with a raw approve/reject value', () => {
     const r = resolveQuestionReply('/approve appr-9', CHAT, undefined, []);
     expect(r).toMatchObject({ kind: 'answer', questionId: 'appr-9', value: 'approve', tracked: false });
+    expect(resolveQuestionReply('/reject ga-9', CHAT, undefined, [])).toMatchObject({
+      questionId: 'ga-9',
+      value: 'reject',
+      tracked: false,
+    });
     expect(resolveQuestionReply('/approve msg-9', CHAT, undefined, []).kind).toBe('none');
   });
 
@@ -114,6 +120,48 @@ describe('resolveQuestionReply', () => {
     expect(resolveQuestionReply('approve', CHAT, undefined, pending).kind).toBe('none');
     expect(resolveQuestionReply('sounds good', CHAT, 'WA1', pending).kind).toBe('none');
     expect(resolveQuestionReply('/help', CHAT, undefined, pending).kind).toBe('none');
+  });
+});
+
+describe('settleAnswer', () => {
+  async function settle(result: unknown) {
+    const pending = new Map([['appr-1', approval('appr-1')]]);
+    const confirm = vi.fn(async () => undefined);
+    const outcome = await settleAnswer(pending, 'appr-1', 'approve', CHAT, async () => result as never, confirm);
+    return { outcome, open: pending.has('appr-1'), confirmed: confirm.mock.calls.length > 0 };
+  }
+
+  it('treats a legacy void result as accepted', async () => {
+    expect(await settle(undefined)).toEqual({ outcome: undefined, open: false, confirmed: true });
+  });
+
+  it('announces and closes an accepted answer', async () => {
+    expect(await settle('accepted')).toEqual({ outcome: 'accepted', open: false, confirmed: true });
+  });
+
+  it('closes silently when the host says the question is already decided', async () => {
+    expect(await settle('closed')).toEqual({ outcome: 'closed', open: false, confirmed: false });
+  });
+
+  it.each(['refused', 'ignored'])('keeps the question open on %s', async (result) => {
+    expect(await settle(result)).toEqual({ outcome: result, open: true, confirmed: false });
+  });
+
+  it('does not drop a question re-asked under the same id meanwhile', async () => {
+    const pending = new Map([['appr-1', approval('appr-1')]]);
+    const reasked = approval('appr-1', 'WA2');
+    await settleAnswer(
+      pending,
+      'appr-1',
+      'approve',
+      CHAT,
+      async () => {
+        pending.set('appr-1', reasked);
+        return 'accepted' as never;
+      },
+      async () => undefined,
+    );
+    expect(pending.get('appr-1')).toBe(reasked);
   });
 });
 
