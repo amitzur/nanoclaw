@@ -21,7 +21,12 @@
  * exposing just user-roles/user-dms) is more churn than it's worth. Revisit
  * if either module becomes genuinely optional (see REFACTOR_PLAN open q #3).
  */
-import { normalizeOptions, type RawOption } from '../../channels/ask-question.js';
+import {
+  CardTooLongError,
+  cardQuestionTooLong,
+  normalizeOptions,
+  type RawOption,
+} from '../../channels/ask-question.js';
 import { getMessagingGroup } from '../../db/messaging-groups.js';
 import {
   bindPendingApprovalMessage,
@@ -193,6 +198,14 @@ function channelTypeOf(userId: string): string {
   return idx < 0 ? '' : userId.slice(0, idx);
 }
 
+/**
+ * A card joins the requester's thread only when it lands in the requester's own
+ * chat; a thread id from any other chat means nothing in the approver's DM.
+ */
+export function approvalCardThread(session: Session, target: MessagingGroup): string | null {
+  return session.messaging_group_id === target.id ? session.thread_id : null;
+}
+
 // ── Request API ──
 
 /** Send a system chat to the agent's session. Used by callers and by the response handler. */
@@ -234,6 +247,13 @@ export interface RequestApprovalOptions {
 export async function requestApproval(opts: RequestApprovalOptions): Promise<void> {
   const { session, action, payload, title, question, agentName, approverUserId } = opts;
 
+  // The approver must see the whole request: refuse what a card can't show in full.
+  const tooLong = cardQuestionTooLong(title, question);
+  if (tooLong) {
+    await notifyAgent(session, `${action} failed: ${tooLong}. Shorten the request and try again.`);
+    return;
+  }
+
   const approvers = approverUserId ? [approverUserId] : await pickApprover(session.agent_group_id);
   if (approvers.length === 0) {
     await notifyAgent(session, `${action} failed: no owner or admin configured to approve.`);
@@ -271,11 +291,12 @@ export async function requestApproval(opts: RequestApprovalOptions): Promise<voi
 
   const adapter = getDeliveryAdapter();
   if (adapter) {
+    let messageId: string | undefined;
     try {
-      const messageId = await adapter.deliver(
+      messageId = await adapter.deliver(
         target.messagingGroup.channel_type,
         target.messagingGroup.platform_id,
-        null,
+        approvalCardThread(session, target.messagingGroup),
         'chat-sdk',
         JSON.stringify({
           type: 'ask_question',
@@ -287,14 +308,25 @@ export async function requestApproval(opts: RequestApprovalOptions): Promise<voi
         undefined,
         target.messagingGroup.instance,
       );
-      if (messageId) await bindPendingApprovalMessage(approvalId, messageId);
     } catch (err) {
       log.error('Failed to deliver approval card', { action, approvalId, err });
       // The single delivery target never saw the card — remove the row so it
       // can't linger as a pending approval nobody can act on.
       await deletePendingApproval(approvalId);
-      await notifyAgent(session, `${action} failed: could not deliver approval request to ${target.userId}.`);
+      // A card the channel refused as too long says why, so the agent can shorten it.
+      const reason =
+        err instanceof CardTooLongError
+          ? `${err.message}. Shorten the request and try again.`
+          : `could not deliver approval request to ${target.userId}.`;
+      await notifyAgent(session, `${action} failed: ${reason}`);
       return;
+    }
+    // Outside the try: the card was delivered, so a failed bind must not delete
+    // its row. Unbound, the approval still resolves by `/approve <id>`.
+    if (messageId) {
+      await bindPendingApprovalMessage(approvalId, messageId).catch((err) =>
+        log.warn('Failed to bind approval card message', { approvalId, err }),
+      );
     }
   }
 
