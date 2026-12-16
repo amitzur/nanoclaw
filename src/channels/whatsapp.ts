@@ -2,7 +2,7 @@
  * WhatsApp channel adapter (v2) — native Baileys v7 implementation.
  *
  * Implements ChannelAdapter directly (no Chat SDK bridge) using
- * @whiskeysockets/baileys 7.0.0-rc.9 (pinned — last release, unmaintained).
+ * @whiskeysockets/baileys 7.0.0-rc14 (pinned exactly in package.json).
  * Ports proven v1 infrastructure: getMessage fallback, outgoing queue,
  * group metadata cache, LID mapping, reconnection with backoff.
  *
@@ -361,6 +361,37 @@ export function resolveQuestionReply(
 export function renderAmbiguousReply(cmd: string, candidates: TrackedQuestion[]): string {
   const lines = candidates.map((q) => `• ${q.title}\n  ${cmd} ${q.questionId}`);
   return `${candidates.length} requests are waiting. Quote the one you mean, or send one of:\n\n${lines.join('\n')}`;
+}
+
+/**
+ * What the host did with an answer, read loosely: a core from before click
+ * outcomes returns nothing (undefined).
+ */
+type AnswerOutcome = 'accepted' | 'refused' | 'closed' | 'ignored' | undefined;
+
+/**
+ * Hand an answer to the host, which decides once. Only an accepted answer is
+ * announced in the chat; a refused one, or one that decided nothing, keeps the
+ * question open (WhatsApp has no private reply, so nothing is posted).
+ * 'ignored' can mean the question is still pending, so only accepted/closed
+ * stop tracking it.
+ */
+export async function settleAnswer(
+  pendingQuestions: Map<string, TrackedQuestion>,
+  questionId: string,
+  value: string,
+  sender: string,
+  onAction: ChannelSetup['onAction'],
+  confirm: () => Promise<unknown>,
+): Promise<AnswerOutcome> {
+  const tracked = pendingQuestions.get(questionId);
+  const result: unknown = await onAction(questionId, value, sender);
+  const outcome = typeof result === 'string' ? (result as AnswerOutcome) : undefined;
+  const shown = outcome ?? 'accepted';
+  const closes = shown === 'accepted' || shown === 'closed';
+  if (closes && pendingQuestions.get(questionId) === tracked) pendingQuestions.delete(questionId);
+  if (shown === 'accepted') await confirm();
+  return outcome;
 }
 
 // --- Markdown → WhatsApp formatting ---
@@ -885,7 +916,7 @@ registerChannelAdapter('whatsapp', {
       msg: WAMessage,
       normalized: any,
     ): Promise<{
-      attachments: Array<{ type: string; name: string; mimeType?: string; data: string }>;
+      attachments: Array<{ type: string; name: string; mimeType?: string; data: string; isVoiceNote?: boolean }>;
       failures: string[];
     }> {
       const mediaTypes: Array<{ key: string; type: string; ext: string }> = [
@@ -894,10 +925,14 @@ registerChannelAdapter('whatsapp', {
         { key: 'audioMessage', type: 'audio', ext: '.ogg' },
         { key: 'documentMessage', type: 'document', ext: '' },
       ];
-      const results: Array<{ type: string; name: string; mimeType?: string; data: string }> = [];
+      const results: Array<{ type: string; name: string; mimeType?: string; data: string; isVoiceNote?: boolean }> = [];
       const failures: string[] = [];
-      for (const { key, type, ext } of mediaTypes) {
+      for (const { key, type: mediaType, ext } of mediaTypes) {
         if (!normalized[key]) continue;
+        // Push-to-talk audio is a voice note: typed 'voice' as iMessage does, and
+        // flagged for transcription modules that read isVoiceNote.
+        const isVoiceNote = key === 'audioMessage' && normalized[key].ptt === true;
+        const type = isVoiceNote ? 'voice' : mediaType;
         try {
           // Pass reuploadRequest so Baileys can ask WhatsApp to re-upload the
           // media when the direct CDN fetch fails or the media URL has expired
@@ -922,7 +957,13 @@ registerChannelAdapter('whatsapp', {
             });
           }
           const mimeType: string | undefined = normalized[key].mimetype ?? undefined;
-          results.push({ type, name: filename, ...(mimeType && { mimeType }), data: buffer.toString('base64') });
+          results.push({
+            type,
+            name: filename,
+            ...(mimeType && { mimeType }),
+            data: buffer.toString('base64'),
+            ...(isVoiceNote && { isVoiceNote }),
+          });
           log.info('Media downloaded', { type, filename });
         } catch (err) {
           log.warn('Failed to download media', { type, err });
@@ -1181,15 +1222,24 @@ registerChannelAdapter('whatsapp', {
                 ? await translateJid(rawVoter, msg.key.participantAlt ?? msg.key.remoteJidAlt ?? undefined)
                 : rawVoter;
               const voterName = msg.pushName || voter.split('@')[0];
-              setupConfig.onAction(tracked.questionId, option.value, bareJid(voter));
-              pendingQuestions.delete(tracked.questionId);
-              await sendRawMessage(chatJid, `${option.selectedLabel} by ${voterName} — ${tracked.title}`);
-              log.info('Question answered', {
-                questionId: tracked.questionId,
-                value: option.value,
-                via: 'poll',
-                voterName,
-              });
+              void settleAnswer(
+                pendingQuestions,
+                tracked.questionId,
+                option.value,
+                bareJid(voter),
+                (...args) => setupConfig.onAction(...args),
+                () => sendRawMessage(chatJid, `${option.selectedLabel} by ${voterName} — ${tracked.title}`),
+              ).then(
+                (outcome) =>
+                  log.info('Question answered', {
+                    questionId: tracked.questionId,
+                    value: option.value,
+                    via: 'poll',
+                    outcome,
+                    voterName,
+                  }),
+                (err: unknown) => log.error('Error answering a WhatsApp question', { err, chatJid }),
+              );
               continue;
             }
 
@@ -1250,18 +1300,30 @@ registerChannelAdapter('whatsapp', {
             if (reply.kind === 'answer') {
               const voterName = msg.pushName || sender.split('@')[0];
               const title = pendingQuestions.get(reply.questionId)?.title;
-              setupConfig.onAction(reply.questionId, reply.value, sender);
-              pendingQuestions.delete(reply.questionId);
-              await sendRawMessage(
-                chatJid,
-                `${reply.label} by ${voterName}${title ? ` — ${title}` : ''} (${reply.questionId})`,
+              // Not awaited: the host may take its time, and the rest of this batch
+              // (after a reconnect, every chat's buffered messages) must not wait.
+              void settleAnswer(
+                pendingQuestions,
+                reply.questionId,
+                reply.value,
+                sender,
+                (...args) => setupConfig.onAction(...args),
+                () =>
+                  sendRawMessage(
+                    chatJid,
+                    `${reply.label} by ${voterName}${title ? ` — ${title}` : ''} (${reply.questionId})`,
+                  ),
+              ).then(
+                (outcome) =>
+                  log.info('Question answered', {
+                    questionId: reply.questionId,
+                    value: reply.value,
+                    tracked: reply.tracked,
+                    outcome,
+                    voterName,
+                  }),
+                (err: unknown) => log.error('Error answering a WhatsApp question', { err, chatJid }),
               );
-              log.info('Question answered', {
-                questionId: reply.questionId,
-                value: reply.value,
-                tracked: reply.tracked,
-                voterName,
-              });
               continue; // Don't forward this reply to the agent
             }
 

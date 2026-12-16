@@ -5,6 +5,7 @@ import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { parse } from 'yaml';
 
 import { detectInstalledGateway, ensureExplicitGatewaySelection, resolveGatewaySelection } from './selection.js';
 
@@ -80,10 +81,12 @@ describe('real detector probe', () => {
       ...host.devDependencies,
       ...host.dependencies,
     };
-    const patches = Object.entries<string>(pnpm?.patchedDependencies ?? {}).map(([dep, file]) => [
-      dep,
-      path.resolve(file),
-    ]);
+    // Patches may also live in pnpm-workspace.yaml (the fork's dashboard patch does).
+    const workspace = parse(fs.readFileSync('pnpm-workspace.yaml', 'utf8')) ?? {};
+    const patches = Object.entries<string>({
+      ...workspace.patchedDependencies,
+      ...pnpm?.patchedDependencies,
+    }).map(([dep, file]) => [dep, path.resolve(file)]);
     const overrides = Object.entries<string>(pnpm?.overrides ?? {}).map(([selector, spec]) => [
       selector,
       spec.startsWith('$') ? deps[spec.slice(1)] : spec,
