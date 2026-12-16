@@ -1441,7 +1441,11 @@ registerChannelAdapter('whatsapp', {
           const poll = connected ? buildQuestionPoll(questionId, title, question, options) : null;
           if (poll) {
             try {
-              if (poll.preamble) preambleSent = !!(await sendRawMessage(platformId, poll.preamble));
+              if (poll.preamble) {
+                preambleSent = !!(await sendRawMessage(platformId, poll.preamble));
+                // Never offer a tappable approval whose details didn't arrive.
+                if (!preambleSent) throw new Error('question details not delivered');
+              }
               const secret = crypto.randomBytes(32);
               const sent = await sock.sendMessage(platformId, {
                 poll: { name: poll.name, values: poll.values, selectableCount: 1, messageSecret: secret },
