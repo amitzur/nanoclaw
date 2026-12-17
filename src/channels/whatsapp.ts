@@ -744,6 +744,19 @@ const ASSISTANT_NAME = waEnv.ASSISTANT_NAME || 'Andy';
 const WHATSAPP_SHARED = resolveSharedMode(waEnv.ASSISTANT_HAS_OWN_NUMBER);
 const WHATSAPP_DEFAULTS: ChannelDefaults = computeWhatsappDefaults(WHATSAPP_SHARED);
 
+/**
+ * Where to send "typing" for a chat. WhatsApp does not show it when it is sent
+ * to the phone JID of a DM that runs on the contact's LID, so prefer the LID.
+ * Groups, and contacts without a known LID, keep their own address.
+ */
+export async function resolveTypingJid(
+  platformId: string,
+  getLidForPhone: (phoneJid: string) => Promise<string | null>,
+): Promise<string> {
+  if (!platformId.endsWith('@s.whatsapp.net')) return platformId;
+  return (await getLidForPhone(platformId)) ?? platformId;
+}
+
 registerChannelAdapter('whatsapp', {
   factory: () => {
     const env = readEnvFile(['WHATSAPP_PHONE_NUMBER', 'WHATSAPP_ENABLED']);
@@ -1569,7 +1582,8 @@ registerChannelAdapter('whatsapp', {
 
       async setTyping(platformId: string) {
         try {
-          await sock.sendPresenceUpdate('composing', platformId);
+          const jid = await resolveTypingJid(platformId, (pn) => sock.signalRepository.lidMapping.getLIDForPN(pn));
+          await sock.sendPresenceUpdate('composing', jid);
         } catch (err) {
           log.debug('Failed to update typing status', { jid: platformId, err });
         }
