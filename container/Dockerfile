@@ -35,6 +35,8 @@ ARG BUN_VERSION=1.4.4
 # SIGTERM instead of being orphaned by the shell entrypoint.
 # poppler-utils: Claude Code's Read tool shells out to pdftoppm to open a PDF;
 # without it every PDF a user sends comes back as an error.
+# ffmpeg: the voice-transcription skill converts and splits audio that a
+# transcription API rejects (format or size) before uploading it.
 RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
     --mount=type=cache,target=/var/lib/apt,sharing=locked \
     apt-get update && apt-get install -y --no-install-recommends \
@@ -57,6 +59,7 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
         libxshmfence1 \
         ca-certificates \
         curl \
+        ffmpeg \
         git \
         poppler-utils \
         tini \

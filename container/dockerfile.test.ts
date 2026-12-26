@@ -19,4 +19,8 @@ describe('container/Dockerfile system packages', () => {
   it('installs poppler-utils (pdftoppm), which Claude Code needs to read a PDF', () => {
     expect(baseAptPackages()).toContain('poppler-utils');
   });
+
+  it('installs ffmpeg, which the voice-transcription skill uses to convert and split audio', () => {
+    expect(baseAptPackages()).toContain('ffmpeg');
+  });
 });
