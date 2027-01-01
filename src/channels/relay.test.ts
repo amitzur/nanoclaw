@@ -14,6 +14,7 @@ vi.mock('../config.js', async () => {
   return { ...actual, DATA_DIR: TEST_DIR };
 });
 
+import { getDb } from '../db/connection.js';
 import { closeDb, createAgentGroup, initTestDb, runMigrations } from '../db/index.js';
 import {
   createMessagingGroupAgent,
@@ -86,6 +87,10 @@ let actions: Array<{ questionId: string; value: string; user: string }>;
 let checked: number[];
 /** Set to make the host's onInbound throw once. */
 let inboundFailsOnce: Error | null;
+/** Set to hold the host's onInbound until it resolves. */
+let inboundHold: Promise<void> | null;
+/** How many times the host's onInbound was entered. */
+let inboundCalls: number;
 
 beforeEach(async () => {
   fs.rmSync(TEST_DIR, { recursive: true, force: true });
@@ -112,6 +117,8 @@ beforeEach(async () => {
   actions = [];
   checked = [];
   inboundFailsOnce = null;
+  inboundHold = null;
+  inboundCalls = 0;
   adapter = createRelayAdapter({
     port: 0,
     secret: SECRET,
@@ -122,7 +129,9 @@ beforeEach(async () => {
     },
   });
   await adapter.setup({
-    onInbound: (platformId, _thread, message) => {
+    onInbound: async (platformId, _thread, message) => {
+      inboundCalls++;
+      if (inboundHold) await inboundHold;
       if (inboundFailsOnce) {
         const err = inboundFailsOnce;
         inboundFailsOnce = null;
@@ -250,6 +259,36 @@ describe('relay inbound (router → tenant)', () => {
     expect(inbound).toHaveLength(1);
   });
 
+  it('makes a repeat that comes while the first is in flight wait for its outcome: a failure too', async () => {
+    let release!: () => void;
+    inboundHold = new Promise((r) => (release = r));
+    inboundFailsOnce = new Error('host down');
+    const first = post(dm());
+    await vi.waitFor(() => expect(inboundCalls).toBe(1));
+    const repeat = post(dm());
+    // The repeat is not answered 200 while the first is still being delivered.
+    const early = await Promise.race([repeat, new Promise((r) => setTimeout(() => r('pending'), 50))]);
+    expect(early).toBe('pending');
+    release();
+    expect(await Promise.all([first, repeat])).toEqual([500, 500]);
+    expect(inboundCalls).toBe(1);
+    // The router's retry then gets through.
+    inboundHold = null;
+    expect(await post(dm())).toBe(200);
+    expect(inbound).toHaveLength(1);
+  });
+
+  it('makes a repeat that comes while the first is in flight wait for its success', async () => {
+    let release!: () => void;
+    inboundHold = new Promise((r) => (release = r));
+    const first = post(dm());
+    await vi.waitFor(() => expect(inboundCalls).toBe(1));
+    const repeat = post(dm());
+    release();
+    expect(await Promise.all([first, repeat])).toEqual([200, 200]);
+    expect(inbound).toHaveLength(1);
+  });
+
   it('answers 404 on any other path', async () => {
     expect(await post(dm(), `Bearer ${SECRET}`, '/v1/other')).toBe(404);
   });
@@ -297,7 +336,8 @@ describe('relay inbound (router → tenant)', () => {
       req.on('error', () => resolve('reset'));
       req.end(Buffer.alloc(MAX_BODY + 1, 'a'));
     });
-    expect([413, 'reset']).toContain(status);
+    // The answer is written before the connection goes.
+    expect(status).toBe(413);
     expect(inbound).toHaveLength(0);
   });
 });
@@ -371,6 +411,32 @@ describe('relay remap (router moves a chat to another agent of this tenant)', ()
     await post(dm({ id: 'MSG-2', agent: 'cli-with-t2' }));
     const ids = (await getMessagingGroupAgents(mgId)).map((w) => w.id).sort();
     expect(ids).toEqual(['mga-manual', wirings[0].id].sort());
+  });
+
+  it('reads the wirings inside the transaction: a hand-made one added just before it wins', async () => {
+    await post(dm({ agent: 't1' }));
+    const { mgId, wirings } = await wiringsOf();
+    // On a third agent: one on t2 itself would only collide with the new wiring.
+    await createAgentGroup({
+      id: 'ag-3',
+      name: 't3',
+      folder: 'cli-with-t3',
+      agent_provider: null,
+      created_at: new Date().toISOString(),
+    });
+    const db = getDb();
+    const original = db.transaction.bind(db);
+    // The tenant wires the chat by hand between the adapter's lookup and its transaction.
+    const spy = vi.spyOn(db, 'transaction').mockImplementationOnce(async (fn) => {
+      await createMessagingGroupAgent({ ...wirings[0], id: 'mga-manual', agent_group_id: 'ag-3', priority: 1 });
+      return original(fn);
+    });
+    try {
+      expect(await post(dm({ id: 'MSG-2', agent: 't2' }))).toBe(200);
+    } finally {
+      spy.mockRestore();
+    }
+    expect((await getMessagingGroupAgents(mgId)).map((w) => w.id).sort()).toEqual(['mga-manual', wirings[0].id].sort());
   });
 
   it('does not rewire when only a hand-made wiring exists', async () => {
@@ -495,11 +561,22 @@ describe('relay outbound (tenant → router)', () => {
     expect(routerRefused).toEqual([{ status: 413, tenant: 't1' }]);
   });
 
-  it('throws when the router refuses, so the host retries', async () => {
-    routerStatus = 403;
+  it('drops a reply the router refuses as malformed (400) instead of retrying it', async () => {
+    routerStatus = 400;
+    const id = await adapter.deliver('1@s.whatsapp.net', null, {
+      kind: 'chat',
+      content: { text: 'x' },
+      deliveryId: 'sess-1:11',
+    });
+    expect(id).toBeUndefined();
+    expect(routerHits).toHaveLength(1);
+  });
+
+  it.each([401, 403, 408, 500, 502, 503])('throws when the router answers %i, so the host retries', async (status) => {
+    routerStatus = status;
     await expect(
       adapter.deliver('972501234567@s.whatsapp.net', null, { kind: 'chat', content: { text: 'x' } }),
-    ).rejects.toThrow(/403/);
+    ).rejects.toThrow(new RegExp(String(status)));
   });
 
   it('renders a card as text', async () => {

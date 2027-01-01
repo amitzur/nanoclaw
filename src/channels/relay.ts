@@ -61,7 +61,7 @@ import {
 import { isUniqueViolation } from '../db/errors.js';
 import { getSessionsByAgentGroup } from '../db/sessions.js';
 import { deleteDestination, getDestinationByTarget } from '../modules/agent-to-agent/db/agent-destinations.js';
-import type { AgentGroup } from '../types.js';
+import type { AgentGroup, MessagingGroupAgent } from '../types.js';
 import { normalizeOptions } from './ask-question.js';
 import { resolveUnknownSenderPolicy, resolveWiringDefaults } from './channel-defaults.js';
 import { registerChannelAdapter } from './channel-registry.js';
@@ -340,16 +340,18 @@ async function provision(m: RelayInbound, agent: AgentGroup): Promise<void> {
     found = await getMessagingGroupWithAgentCount(RELAY_CHANNEL_TYPE, m.chat.jid, RELAY_INSTANCE);
     if (!found) throw new Error('messaging group vanished after insert');
   }
-  const { mg, agentCount } = found;
+  const { mg } = found;
   if (mg.denied_at) return;
-  const wirings = agentCount > 0 ? await getMessagingGroupAgents(mg.id) : [];
-  if (wirings.some((w) => w.agent_group_id === agent.id)) return;
-  // The tenant wired this chat itself: its configuration wins.
-  if (wirings.some((w) => !isRelayWiring(w.id))) return;
 
   const engage = resolveWiringDefaults(RELAY_INSTANCE, isGroup, agent.name, RELAY_CHANNEL_TYPE);
+  let wirings: MessagingGroupAgent[];
   try {
-    await getDb().transaction(async () => {
+    // Read in the transaction: a wiring the tenant adds meanwhile is never deleted as a remap.
+    const rewired = await getDb().transaction(async () => {
+      const current = await getMessagingGroupAgents(mg.id);
+      if (current.some((w) => w.agent_group_id === agent.id)) return null;
+      // The tenant wired this chat itself: its configuration wins.
+      if (current.some((w) => !isRelayWiring(w.id))) return null;
       await createMessagingGroupAgent({
         id: newId(RELAY_WIRING_PREFIX.slice(0, -1)),
         messaging_group_id: mg.id,
@@ -364,11 +366,14 @@ async function provision(m: RelayInbound, agent: AgentGroup): Promise<void> {
         created_at: new Date().toISOString(),
       });
       // A remap: the chat leaves the agents it was on.
-      for (const old of wirings) {
+      for (const old of current) {
         await deleteMessagingGroupAgent(old.id);
         await dropChannelDestination(old.agent_group_id, mg.id);
       }
+      return current;
     });
+    if (!rewired) return;
+    wirings = rewired;
   } catch (err) {
     if (!isUniqueViolation(err)) throw err;
     return;
@@ -390,6 +395,8 @@ export function createRelayAdapter(cfg: RelayConfig): RelayAdapter {
   let server: http.Server | undefined;
   let setupConfig: ChannelSetup;
   const seen = new Set<string>();
+  /** Inbound ids still being delivered, so a repeat can wait for the outcome. */
+  const inFlight = new Map<string, Promise<number>>();
   const pendingQuestions = new Map<string, TrackedQuestion>();
   // Provisioning is serialized so two first messages of one chat can't both wire it.
   let provisioning: Promise<unknown> = Promise.resolve();
@@ -405,9 +412,10 @@ export function createRelayAdapter(cfg: RelayConfig): RelayAdapter {
 
   /**
    * POST one reply to the router; resolves with the WhatsApp message id it
-   * returns. A 413 (too big, a retry can't help) is logged and dropped:
-   * undefined. Any other refusal, a timeout or a reset throws, so the host
-   * retries with the same deliveryId.
+   * returns. A 400 or 413 (malformed or too big: a retry can't help) is
+   * logged and dropped: undefined. Any other refusal (401, 403, 408, 5xx,
+   * 503 busy included), a timeout or a reset throws, so the host retries with
+   * the same deliveryId.
    */
   function sendToRouter(jid: string, out: RelayOutboundBody, deliveryId?: string): Promise<string | undefined> {
     // The secret goes only to a listener the router owns.
@@ -434,8 +442,9 @@ export function createRelayAdapter(cfg: RelayConfig): RelayAdapter {
           // Decided on the status alone: a refusal carries Connection: close, and its body may be cut off.
           if (status < 200 || status >= 300) {
             res.resume();
-            if (status !== 413) return reject(new Error(`relay router answered ${status}`));
-            log.warn('Relay: router refused a reply as too large, dropped', {
+            if (status !== 400 && status !== 413) return reject(new Error(`relay router answered ${status}`));
+            log.warn(`Relay: router refused a reply as ${status === 413 ? 'too large' : 'malformed'}, dropped`, {
+              status,
               jid,
               deliveryId,
               bytes: Buffer.byteLength(body),
@@ -466,12 +475,19 @@ export function createRelayAdapter(cfg: RelayConfig): RelayAdapter {
   async function handleInbound(m: RelayInbound): Promise<number> {
     const agent = await resolveAgent(m.agent);
     if (!agent) return 404;
+    // A repeat while the first is still being delivered gets that delivery's outcome, failure included.
+    const pending = inFlight.get(m.id);
+    if (pending) return pending;
     if (!markSeen(m.id)) return 200;
-    try {
-      return await deliverInbound(m, agent);
-    } catch (err) {
+    const run = deliverInbound(m, agent).catch((err: unknown) => {
       seen.delete(m.id); // not delivered: let the router's retry through
       throw err;
+    });
+    inFlight.set(m.id, run);
+    try {
+      return await run;
+    } finally {
+      inFlight.delete(m.id);
     }
   }
 
@@ -545,8 +561,10 @@ export function createRelayAdapter(cfg: RelayConfig): RelayAdapter {
     req.on('data', (c: Buffer) => {
       size += c.length;
       if (size > MAX_BODY) {
-        answer(413);
-        req.destroy();
+        if (res.headersSent) return;
+        chunks.length = 0;
+        // Closed once the answer is out, not before: a destroy now could cut it off.
+        res.writeHead(413, { connection: 'close' }).end(() => req.destroy());
       } else chunks.push(c);
     });
     req.on('end', () => {
