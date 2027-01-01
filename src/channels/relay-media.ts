@@ -119,7 +119,11 @@ const KIND_EXT: Record<RelayMediaKind, string> = {
   sticker: 'webp',
 };
 
-const mb = (bytes: number) => `${(bytes / (1024 * 1024)).toFixed(1)} MiB`;
+/**
+ * A size in MiB to two decimals, rounded up: a note about a size over a limit
+ * never prints the limit itself (16 MiB + 1 byte is "16.01 MiB", not "16.00").
+ */
+export const mb = (bytes: number) => `${(Math.ceil((bytes / (1024 * 1024)) * 100) / 100).toFixed(2)} MiB`;
 
 /** The note the agent reads for an attachment it doesn't get. Same wording as the native adapter for a failed download. */
 function omittedNote(

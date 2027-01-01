@@ -54,6 +54,10 @@ let routerStatus: number | 'reset' = 200;
 let routerStatusSeq: number[] = [];
 /** Requests refused before the body was read, as the real router refuses them. */
 let routerRefused: Array<{ status: number; tenant?: string }> = [];
+/** What reached WhatsApp: one entry per send, a repeated deliveryId not sent again. */
+let routerSent: Array<Record<string, unknown>> = [];
+/** deliveryId → the id it was sent as. Like the router's sentIds: only a 2xx send is remembered. */
+let routerSentIds = new Map<string, string>();
 
 /** Like the router's outbound.ts: X-Clawhouse-Tenant and the bearer are checked before any body is read. */
 beforeAll(async () => {
@@ -66,14 +70,23 @@ beforeAll(async () => {
     if (tenant !== 't1' || req.headers.authorization !== `Bearer ${SECRET}`) return refuse(401);
     if (routerStatus === 'reset') return req.socket.destroy();
     if (routerStatus === 408 || routerStatus === 413) return refuse(routerStatus);
-    const status = routerStatusSeq.shift() ?? routerStatus;
     const chunks: Buffer[] = [];
     req.on('data', (c: Buffer) => chunks.push(c));
     req.on('end', () => {
       const body = JSON.parse(Buffer.concat(chunks).toString()) as Record<string, unknown>;
       routerHits.push({ tenant, auth: req.headers.authorization, body });
       if (body.tenant !== undefined && body.tenant !== tenant) return res.writeHead(400).end('{}');
-      res.writeHead(status, { 'content-type': 'application/json' }).end(JSON.stringify({ id: 'WA-1' }));
+      const answer = (status: number, id: string) =>
+        res.writeHead(status, { 'content-type': 'application/json' }).end(JSON.stringify({ id }));
+      // A repeated deliveryId answers the first send's id and sends nothing, as the router does.
+      const earlier = typeof body.deliveryId === 'string' ? routerSentIds.get(body.deliveryId) : undefined;
+      if (earlier) return answer(200, earlier);
+      const status = routerStatusSeq.shift() ?? routerStatus;
+      if (status !== 200) return answer(status as number, '');
+      const id = `WA-${routerSent.length + 1}`;
+      routerSent.push(body);
+      if (typeof body.deliveryId === 'string') routerSentIds.set(body.deliveryId, id);
+      answer(200, id);
     });
   });
   await new Promise<void>((r) => router.listen(0, '127.0.0.1', r));
@@ -114,6 +127,8 @@ beforeEach(async () => {
   });
   routerHits = [];
   routerRefused = [];
+  routerSent = [];
+  routerSentIds = new Map();
   routerStatus = 200;
   routerStatusSeq = [];
   inbound = [];
@@ -358,7 +373,7 @@ describe('relay inbound (router → tenant)', () => {
   it('tells the agent about media the router omitted, or that decodes to over 25 MiB', async () => {
     const omitted = [{ kind: 'video', mimeType: 'video/mp4', size: 40 * 1024 * 1024, omitted: 'too-large' }];
     expect(await post(dm({ text: 'watch', media: omitted }))).toBe(200);
-    expect(inbound[0].message.content).toMatchObject({ text: 'watch\n[video not received: too large (40.0 MiB)]' });
+    expect(inbound[0].message.content).toMatchObject({ text: 'watch\n[video not received: too large (40.00 MiB)]' });
     expect((inbound[0].message.content as Record<string, unknown>).attachments).toBeUndefined();
 
     const failed = [{ kind: 'image', mimeType: 'image/jpeg', omitted: 'download-failed' }];
@@ -779,7 +794,7 @@ describe('relay outbound (tenant → router)', () => {
     });
     expect(routerHits).toHaveLength(1);
     expect(routerHits[0].body.media).toBeUndefined();
-    expect(routerHits[0].body.text).toBe("the video\n[big.mp4 not sent: 16.0 MiB is over WhatsApp's 16 MiB limit]");
+    expect(routerHits[0].body.text).toBe("the video\n[big.mp4 not sent: 16.01 MiB is over WhatsApp's 16 MiB limit]");
   });
 
   it('rejects a multi-file reply when a later part fails, and a redelivery sends the same part ids', async () => {
@@ -811,18 +826,53 @@ describe('relay outbound (tenant → router)', () => {
     expect(routerHits.map((h) => h.body.deliveryId)).toEqual([undefined, undefined]);
   });
 
-  it('sends the caption on its own with a note when the router refuses the captioned file', async () => {
-    routerStatusSeq = [400];
-    const id = await adapter.deliver('1@s.whatsapp.net', null, {
-      kind: 'chat',
-      content: { text: 'your **chart**' },
-      files: [{ filename: 'chart.png', data: Buffer.from('png') }],
-      deliveryId: 'sess-1:24',
-    });
-    expect(id).toBe('WA-1');
-    expect(routerHits.map((h) => [h.body.text, h.body.media !== undefined, h.body.deliveryId])).toEqual([
-      ['your *chart*', true, 'sess-1:24'],
-      ['your *chart*\n[chart.png not sent]', false, 'sess-1:24:text'],
+  it.each([400, 413])(
+    'sends the caption on its own with a note when the router refuses the captioned file (%i)',
+    async (status) => {
+      routerStatusSeq = [status];
+      const id = await adapter.deliver('1@s.whatsapp.net', null, {
+        kind: 'chat',
+        content: { text: 'your **chart**' },
+        files: [{ filename: 'chart.png', data: Buffer.from('png') }],
+        deliveryId: 'sess-1:24',
+      });
+      expect(id).toBe('WA-1');
+      expect(routerHits.map((h) => [h.body.text, h.body.media !== undefined, h.body.deliveryId])).toEqual([
+        ['your *chart*', true, 'sess-1:24'],
+        ['your *chart*\n[chart.png not sent]', false, 'sess-1:24:text'],
+      ]);
+    },
+  );
+
+  it('sends a refused caption once across a retry: the fallback is deduped, the failed part resent', async () => {
+    const reply = {
+      kind: 'chat' as const,
+      content: { text: 'two' },
+      files: [
+        { filename: 'chart.png', data: Buffer.from('png') },
+        { filename: 'b.pdf', data: Buffer.from('b') },
+      ],
+      deliveryId: 'sess-1:25',
+    };
+    // First delivery: the captioned file is refused, its text goes as :text, then :1 fails.
+    // The redelivery: the captioned file is refused again (same body), :text and :1 go.
+    routerStatusSeq = [400, 200, 503, 400];
+    await expect(adapter.deliver('1@s.whatsapp.net', null, reply)).rejects.toThrow(/503/);
+    expect(await adapter.deliver('1@s.whatsapp.net', null, reply)).toBe('WA-1');
+    expect(routerHits.map((h) => [h.body.deliveryId, h.body.media !== undefined])).toEqual([
+      ['sess-1:25', true],
+      ['sess-1:25:text', false],
+      ['sess-1:25:1', true],
+      ['sess-1:25', true],
+      ['sess-1:25:text', false],
+      ['sess-1:25:1', true],
+    ]);
+    // What reached WhatsApp: the text once, then the second file.
+    expect(
+      routerSent.map((b) => [b.deliveryId, b.text, (b.media as { fileName?: string } | undefined)?.fileName]),
+    ).toEqual([
+      ['sess-1:25:text', 'two\n[chart.png not sent]', undefined],
+      ['sess-1:25:1', undefined, 'b.pdf'],
     ]);
   });
 

@@ -567,6 +567,10 @@ export function createRelayAdapter(cfg: RelayConfig): RelayAdapter {
     // writes them to inbox/<id>/ and the agent is told where. One it won't get
     // (omitted by the router, or too big) becomes a note in the text.
     const { attachments, notes } = m.media ? inboundAttachments(m.media) : { attachments: [], notes: [] };
+    // The attachments hold each base64 string now; the parsed body lets go of
+    // its reference, so the string is freed with the attachments once the host
+    // has them, not when this message's delivery settles.
+    for (const e of m.media ?? []) delete (e as { data?: string }).data;
     const text = withNotes(m.text, notes);
     if (m.media) {
       log.info('Relay: inbound media', { id: m.id, attached: attachments.length, dropped: notes.length });
@@ -640,7 +644,9 @@ export function createRelayAdapter(cfg: RelayConfig): RelayAdapter {
     });
     req.on('end', () => {
       if (size > MAX_BODY) return;
-      const m = parseInbound(Buffer.concat(chunks).toString('utf8'));
+      const raw = Buffer.concat(chunks);
+      chunks.length = 0; // a body is up to 35 MiB: don't hold it twice
+      const m = parseInbound(raw.toString('utf8'));
       if (m === 400) return answer(400);
       handleInbound(m).then(answer, (err: unknown) => {
         log.error('Relay: inbound failed', { err, id: m.id });

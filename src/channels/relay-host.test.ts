@@ -31,7 +31,7 @@ import {
   initTestDb,
   runMigrations,
 } from '../db/index.js';
-import { getMessagingGroupWithAgentCount } from '../db/messaging-groups.js';
+import { getMessagingGroupAgents, getMessagingGroupWithAgentCount } from '../db/messaging-groups.js';
 import { getSessionsByAgentGroup } from '../db/sessions.js';
 import { inboundDbPath } from '../mailbox/sqlite/paths.js';
 import { routeInbound } from '../router.js';
@@ -195,6 +195,35 @@ describe('relay → host router', () => {
     });
     expect(att.data).toBeUndefined(); // the file holds it, not the DB
     expect(fs.readFileSync(path.join(sessionDir('ag-dana', session.id), att.localPath as string))).toEqual(audio);
+  });
+
+  // OPEN DECISION (clawhouse#68, "Open: group voice notes" in the PR body): a group voice note has
+  // no caption, so it can't match the group wiring's `\b{name}\b` pattern, and the wiring's
+  // `ignored_message_policy: 'drop'` throws it away. This pins today's behaviour. If relay group
+  // wirings move to `accumulate`, flip the last two assertions: a session exists and the row is
+  // stored, not triggering, with its attachment in the inbox.
+  it('drops a group voice note today: no caption, so no mention of the agent (open decision)', async () => {
+    const GROUP = '120363000000000000@g.us';
+    const audio = Buffer.from('OggS not really opus');
+    const media = [
+      { kind: 'voice', mimeType: 'audio/ogg; codecs=opus', size: audio.length, data: audio.toString('base64') },
+    ];
+    expect(await post({ ...dm('G1', ''), chat: { kind: 'group', jid: GROUP }, media })).toBe(200);
+    await Promise.all(routed);
+
+    const found = await getMessagingGroupWithAgentCount('whatsapp', GROUP, 'relay');
+    expect(await getMessagingGroupAgents(found!.mg.id)).toMatchObject([
+      {
+        agent_group_id: 'ag-dana',
+        engage_mode: 'pattern',
+        engage_pattern: '\\bdana\\b',
+        ignored_message_policy: 'drop',
+      },
+    ]);
+    // Dropped: no session, no row in any inbound.db, so nothing written to an inbox folder either.
+    const sessions = await getSessionsByAgentGroup('ag-dana');
+    expect(sessions).toHaveLength(0);
+    expect(sessions.flatMap((s) => inboxTexts('ag-dana', s.id))).toEqual([]);
   });
 
   it('routes nothing for a bad secret', async () => {

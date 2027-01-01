@@ -10,6 +10,7 @@ import {
   MAX_FILE_NAME_BYTES,
   MAX_INBOUND_MEDIA_BYTES,
   MAX_OUTBOUND_MEDIA_BYTES,
+  mb,
   mimeForFileName,
   parseInboundMedia,
   type RelayInboundMedia,
@@ -126,7 +127,7 @@ describe('inboundAttachments', () => {
   it('turns an omitted attachment into a note', () => {
     expect(one({ kind: 'video', mimeType: 'video/mp4', size: 40 * 1024 * 1024, omitted: 'too-large' })).toEqual({
       attachments: [],
-      notes: ['[video not received: too large (40.0 MiB)]'],
+      notes: ['[video not received: too large (40.00 MiB)]'],
     });
     expect(one({ kind: 'document', mimeType: 'x/y', fileName: 'big.zip', omitted: 'too-large' }).notes).toEqual([
       '[document big.zip not received: too large]',
@@ -139,9 +140,19 @@ describe('inboundAttachments', () => {
   it('refuses media that decodes to over 25 MiB, with a note, and takes exactly 25 MiB', () => {
     const over = one({ kind: 'video', mimeType: 'video/mp4', data: zerosB64(MAX_INBOUND_MEDIA_BYTES + 1) });
     expect(over.attachments).toEqual([]);
-    expect(over.notes).toEqual(['[video not received: too large (25.0 MiB)]']);
+    expect(over.notes).toEqual(['[video not received: too large (25.01 MiB)]']);
     const at = one({ kind: 'video', mimeType: 'video/mp4', data: zerosB64(MAX_INBOUND_MEDIA_BYTES) });
     expect(at.attachments[0].size).toBe(MAX_INBOUND_MEDIA_BYTES);
+  });
+});
+
+describe('mb', () => {
+  it('prints two decimals, rounded up, so a size just over a limit never reads as the limit', () => {
+    expect(mb(MAX_OUTBOUND_MEDIA_BYTES)).toBe('16.00 MiB');
+    expect(mb(MAX_OUTBOUND_MEDIA_BYTES + 1)).toBe('16.01 MiB');
+    expect(mb(MAX_INBOUND_MEDIA_BYTES + 1)).toBe('25.01 MiB');
+    expect(mb(40 * 1024 * 1024)).toBe('40.00 MiB');
+    expect(mb(1536 * 1024)).toBe('1.50 MiB');
   });
 });
 
@@ -176,7 +187,7 @@ describe('outbound media', () => {
 
   it('refuses a file over 16 MiB or an empty one with a note, and takes exactly 16 MiB', () => {
     expect(toRelayMedia({ filename: 'big.mp4', data: Buffer.alloc(MAX_OUTBOUND_MEDIA_BYTES + 1) })).toBe(
-      "[big.mp4 not sent: 16.0 MiB is over WhatsApp's 16 MiB limit]",
+      "[big.mp4 not sent: 16.01 MiB is over WhatsApp's 16 MiB limit]",
     );
     expect(toRelayMedia({ filename: 'e.txt', data: Buffer.alloc(0) })).toBe('[e.txt not sent: it is empty]');
     expect(toRelayMedia({ filename: 'max.mp4', data: Buffer.alloc(MAX_OUTBOUND_MEDIA_BYTES) })).toMatchObject({
@@ -189,7 +200,7 @@ describe('outbound file notes', () => {
   it('checks a file by size alone: a note when it cannot go, undefined when it can', () => {
     expect(fileNotSentNote({ filename: 'max.mp4', data: Buffer.alloc(MAX_OUTBOUND_MEDIA_BYTES) })).toBeUndefined();
     expect(fileNotSentNote({ filename: 'big.mp4', data: Buffer.alloc(MAX_OUTBOUND_MEDIA_BYTES + 1) })).toBe(
-      "[big.mp4 not sent: 16.0 MiB is over WhatsApp's 16 MiB limit]",
+      "[big.mp4 not sent: 16.01 MiB is over WhatsApp's 16 MiB limit]",
     );
   });
 
