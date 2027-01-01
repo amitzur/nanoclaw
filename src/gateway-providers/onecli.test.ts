@@ -470,6 +470,17 @@ describe('OneCLI gateway package', () => {
     expect(fs.existsSync(path.join(data, 'onecli', 'provider-credentials.json'))).toBe(false);
   });
 
+  it('a spawn before the login marks nothing, so a key saved under the name later is still adopted', async () => {
+    const vault: Array<{ id: string; name: string }> = [];
+    const gateway = fakeGateway({ vault });
+    await expect(grant(gateway)).resolves.toEqual([]);
+    expect(readRecord(data)).toEqual({ providers: {}, matched: [] });
+    // Saved under the login's name without recording its id (e.g. by a portal writing the vault API).
+    vault.push({ id: 'sec-late', name: 'Anthropic' });
+    await expect(grant(gateway)).resolves.toEqual(['sec-late']);
+    expect(readRecord(data)).toEqual({ providers: { claude: ['sec-late'] }, matched: ['claude'] });
+  });
+
   it('matches by name only once: after this install’s credential is deleted, another same-named one is not adopted', async () => {
     writeRecord(data, { claude: ['sec-gone'] });
     const gateway = fakeGateway({ vault: [{ id: 'sec-other', name: 'Anthropic' }] });

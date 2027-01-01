@@ -187,7 +187,8 @@ export class DuplicateSavedCredentialsError extends Error {}
 
 /**
  * Once per provider, for an install that saved credentials before ids were
- * recorded: record the ones saved under NanoClaw's names. Run it under the
+ * recorded: record the ones saved under NanoClaw's names. Finding none marks
+ * nothing, so the match runs again on a later spawn. Run it under the
  * record lock. Anything recorded wins, even an id `secrets` does not list (a
  * login newer than that list, or a deleted secret its login must replace).
  */
@@ -206,6 +207,9 @@ export function adoptSavedProviderCredentials(
           `run that login again to record the one to use, or delete the extra secrets`,
       );
     }
+    // Nothing saved yet (a spawn before the login): stay unmatched, so a key
+    // saved under the name later is still adopted.
+    if (!saved.ids.length) return;
     record.providers[provider] = saved.ids;
   }
   record.matched.push(provider);
