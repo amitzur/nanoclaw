@@ -13,11 +13,14 @@
  *                    text, media?}
  *                   2xx accepted (a repeated id is dropped), 400 bad body/unknown v,
  *                   401 bad secret, 404 unknown agent, 413 body over 35 MiB.
- *                   `text` may be "" only when `media` is present. `media` (clawhouse#47)
- *                   is accepted but not yet saved (clawhouse#68); see TODO in deliverInbound.
+ *                   `text` may be "" only when `media` is present. `media` (clawhouse#47) is a
+ *                   list of attachments, handed to the host like the native adapter's, which
+ *                   saves them to the session inbox; see relay-media.ts.
  *   here → router   POST <RELAY_ROUTER_URL>/v1/outbound
  *                   X-Clawhouse-Tenant: <RELAY_TENANT>, Authorization: Bearer <secret>
  *                   {v:1, tenant?, chat:{jid}, text?, media?:{kind, mimeType, data, fileName?}, deliveryId?}
+ *                   One attachment per request: a reply with files is one request per file, the
+ *                   text as the first one's caption.
  *                   → 200 {id}. The router checks header and bearer before it reads the
  *                   body; `tenant`, when sent, must equal the header. 413 (too big) is
  *                   logged and dropped; anything else non-2xx (408, 5xx, ...) or a reset
@@ -67,6 +70,17 @@ import { resolveUnknownSenderPolicy, resolveWiringDefaults } from './channel-def
 import { registerChannelAdapter } from './channel-registry.js';
 import { formatForWhatsApp } from './relay-format.js';
 import {
+  fileNotSentNote,
+  fileRefusedNote,
+  inboundAttachments,
+  MAX_CAPTION,
+  parseInboundMedia,
+  type RelayInboundMedia,
+  type RelayOutboundMedia,
+  toRelayMedia,
+  withNotes,
+} from './relay-media.js';
+import {
   renderAmbiguousReply,
   renderCardText,
   renderQuestionText,
@@ -74,7 +88,7 @@ import {
   settleAnswer,
   type TrackedQuestion,
 } from './whatsapp.js';
-import type { ChannelAdapter, ChannelDefaults, ChannelSetup, OutboundMessage } from './adapter.js';
+import type { ChannelAdapter, ChannelDefaults, ChannelSetup, OutboundFile, OutboundMessage } from './adapter.js';
 
 export const RELAY_CHANNEL_TYPE = 'whatsapp';
 export const RELAY_INSTANCE = 'relay';
@@ -199,14 +213,7 @@ export function procListenerCheck(
 
 // --- Outbound wire ----------------------------------------------------------
 
-/** One attachment, as the router's parseOutboundMedia reads it. Sent from clawhouse#68 on. */
-export interface RelayOutboundMedia {
-  kind: 'image' | 'video' | 'audio' | 'voice' | 'document' | 'sticker';
-  mimeType: string;
-  /** The file in padded base64, up to 16 MiB decoded. */
-  data: string;
-  fileName?: string;
-}
+export type { RelayOutboundMedia } from './relay-media.js';
 
 /** A reply's content: text is required without media, and is the caption with it. */
 export interface RelayOutboundBody {
@@ -224,8 +231,8 @@ interface RelayInbound {
   sender: { phone: string; jid: string; name?: string };
   timestamp: string;
   text: string;
-  /** clawhouse#47 attachments; only their presence is checked for now. */
-  media?: unknown[];
+  /** clawhouse#47 attachments, checked by parseInboundMedia. */
+  media?: RelayInboundMedia[];
 }
 
 /** Per-field caps, in UTF-16 units. `text` is WhatsApp's own message limit. */
@@ -260,7 +267,7 @@ export function parseInbound(body: string): RelayInbound | 400 {
   const chat = m.chat as Record<string, unknown> | undefined;
   const sender = m.sender as Record<string, unknown> | undefined;
   if (!isStr(m.id, FIELD_MAX.id) || !isStr(m.agent, FIELD_MAX.agent) || !isTimestamp(m.timestamp)) return 400;
-  if (m.media !== undefined && (!Array.isArray(m.media) || m.media.length === 0)) return 400;
+  if (m.media !== undefined && !parseInboundMedia(m.media)) return 400;
   // Empty text only as a media message without a caption.
   if (typeof m.text !== 'string' || m.text.length > FIELD_MAX.text || (m.text === '' && !m.media)) return 400;
   if (!chat || (chat.kind !== 'dm' && chat.kind !== 'group') || !isStr(chat.jid, FIELD_MAX.jid)) return 400;
@@ -418,6 +425,11 @@ export function createRelayAdapter(cfg: RelayConfig): RelayAdapter {
    * the same deliveryId.
    */
   function sendToRouter(jid: string, out: RelayOutboundBody, deliveryId?: string): Promise<string | undefined> {
+    return postToRouter(jid, out, deliveryId).then((id) => id ?? undefined);
+  }
+
+  /** sendToRouter, telling a refusal (400/413: null) from a 2xx without an id (undefined). */
+  function postToRouter(jid: string, out: RelayOutboundBody, deliveryId?: string): Promise<string | null | undefined> {
     // The secret goes only to a listener the router owns.
     cfg.checkRouter?.(routerPort);
     const body = JSON.stringify({ v: 1, tenant: cfg.tenant, chat: { jid }, ...out, ...(deliveryId && { deliveryId }) });
@@ -449,7 +461,7 @@ export function createRelayAdapter(cfg: RelayConfig): RelayAdapter {
               deliveryId,
               bytes: Buffer.byteLength(body),
             });
-            return resolve(undefined);
+            return resolve(null);
           }
           const chunks: Buffer[] = [];
           res.on('data', (c: Buffer) => chunks.push(c));
@@ -470,6 +482,61 @@ export function createRelayAdapter(cfg: RelayConfig): RelayAdapter {
       req.on('error', reject);
       req.end(body);
     });
+  }
+
+  /**
+   * A reply with files: one router request per file (the router takes one
+   * attachment each), the text as the first one's caption. A file that can't
+   * go (over 16 MiB, empty) becomes a note in the text instead. Text too long
+   * for a caption goes first, on its own. Each request has its own
+   * deliveryId, derived from the message's, so a retry of the whole reply
+   * sends every part once. Resolves with the first part's message id.
+   *
+   * Files are checked by size up front and base64-encoded one at a time, as
+   * each part goes, so a reply never holds every file's base64 at once. If the
+   * router refuses the captioned part (400/413), the caption goes on its own
+   * with a note, so the text isn't lost with the file.
+   */
+  async function sendFiles(
+    jid: string,
+    text: string | undefined,
+    files: OutboundFile[],
+    deliveryId?: string,
+  ): Promise<string | undefined> {
+    const sendable: OutboundFile[] = [];
+    const notes: string[] = [];
+    for (const f of files) {
+      const note = fileNotSentNote(f);
+      if (note) notes.push(note);
+      else sendable.push(f);
+    }
+    if (notes.length) log.warn('Relay: files not sent', { jid, deliveryId, notSent: notes.length });
+    const body = withNotes(text ? formatForWhatsApp(text) : '', notes);
+    const captioned = !!body && sendable.length > 0 && body.length <= MAX_CAPTION;
+    const parts: Array<{ text?: string; file?: OutboundFile }> = [];
+    if (body && !captioned) parts.push({ text: body });
+    sendable.forEach((file, i) => parts.push(captioned && i === 0 ? { text: body, file } : { file }));
+    let first: string | undefined;
+    for (const [i, part] of parts.entries()) {
+      const partId = deliveryId && (i === 0 ? deliveryId : `${deliveryId}:${i}`);
+      let out: RelayOutboundBody = { ...(part.text && { text: part.text }) };
+      if (part.file) {
+        const media: RelayOutboundMedia | string = toRelayMedia(part.file);
+        if (typeof media === 'string') throw new Error('relay: a checked file failed its check'); // unreachable
+        out = { ...out, media };
+      }
+      let id = await postToRouter(jid, out, partId);
+      if (id === null && part.file && part.text) {
+        // The captioned file was refused: send the text alone, with a note for the file.
+        id = await postToRouter(
+          jid,
+          { text: withNotes(part.text, [fileRefusedNote(part.file)]) },
+          partId && `${partId}:text`,
+        );
+      }
+      if (i === 0) first = id ?? undefined;
+    }
+    return first;
   }
 
   async function handleInbound(m: RelayInbound): Promise<number> {
@@ -496,16 +563,23 @@ export function createRelayAdapter(cfg: RelayConfig): RelayAdapter {
     provisioning = run.catch(() => undefined);
     await run;
 
-    // TODO(clawhouse#68): save m.media into the session inbox and pass it on
-    // as attachments. Until then media is dropped and only its caption goes on.
-    if (m.text === '') {
-      log.info('Relay: media without caption, not delivered yet (clawhouse#68)', { id: m.id, jid: m.chat.jid });
-      return 200;
+    // Attachments go to the host inline, as the native adapter's do: the host
+    // writes them to inbox/<id>/ and the agent is told where. One it won't get
+    // (omitted by the router, or too big) becomes a note in the text.
+    const { attachments, notes } = m.media ? inboundAttachments(m.media) : { attachments: [], notes: [] };
+    // The attachments hold each base64 string now; the parsed body lets go of
+    // its reference, so the string is freed with the attachments once the host
+    // has them, not when this message's delivery settles.
+    for (const e of m.media ?? []) delete (e as { data?: string }).data;
+    const text = withNotes(m.text, notes);
+    if (m.media) {
+      log.info('Relay: inbound media', { id: m.id, attached: attachments.length, dropped: notes.length });
     }
-    if (m.media) log.info('Relay: media dropped, caption delivered (clawhouse#68)', { id: m.id, jid: m.chat.jid });
 
-    // A reply to a pending question is an answer, not conversation.
-    const reply = resolveQuestionReply(m.text, m.chat.jid, undefined, pendingQuestions.values());
+    // A reply to a pending question is an answer, not conversation; a message with media never is.
+    const reply = m.media
+      ? ({ kind: 'none' } as const)
+      : resolveQuestionReply(m.text, m.chat.jid, undefined, pendingQuestions.values());
     if (reply.kind === 'ambiguous') {
       await sendToRouter(m.chat.jid, { text: renderAmbiguousReply(m.text.trim().split(/\s+/)[0], reply.candidates) });
       return 200;
@@ -536,9 +610,10 @@ export function createRelayAdapter(cfg: RelayConfig): RelayAdapter {
       isGroup,
       timestamp: m.timestamp,
       content: {
-        text: m.text,
+        text,
         sender: m.sender.jid,
         senderName: m.sender.name || m.sender.phone,
+        ...(attachments.length > 0 && { attachments }),
         isGroup,
         chatJid: m.chat.jid,
       },
@@ -569,7 +644,9 @@ export function createRelayAdapter(cfg: RelayConfig): RelayAdapter {
     });
     req.on('end', () => {
       if (size > MAX_BODY) return;
-      const m = parseInbound(Buffer.concat(chunks).toString('utf8'));
+      const raw = Buffer.concat(chunks);
+      chunks.length = 0; // a body is up to 35 MiB: don't hold it twice
+      const m = parseInbound(raw.toString('utf8'));
       if (m === 400) return answer(400);
       handleInbound(m).then(answer, (err: unknown) => {
         log.error('Relay: inbound failed', { err, id: m.id });
@@ -640,13 +717,7 @@ export function createRelayAdapter(cfg: RelayConfig): RelayAdapter {
       } else {
         text = (content.markdown as string) || (content.text as string);
       }
-      if (message.files?.length) {
-        // TODO(clawhouse#68): send files as `media` (RelayOutboundMedia); until then the text still goes out.
-        log.warn('Relay: file attachments not supported yet, sending text only', {
-          platformId,
-          files: message.files.map((f) => f.filename),
-        });
-      }
+      if (message.files?.length) return sendFiles(platformId, text, message.files, message.deliveryId);
       if (!text) {
         log.warn('Relay: outbound message has no text to send — skipping', { platformId, type: content.type });
         return undefined;

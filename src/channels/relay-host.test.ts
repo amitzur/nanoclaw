@@ -8,6 +8,7 @@
 import Database from 'better-sqlite3';
 import fs from 'fs';
 import http from 'http';
+import path from 'path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const { TEST_DIR } = vi.hoisted(() => ({ TEST_DIR: `/tmp/nanoclaw-relay-host-test-${process.pid}` }));
@@ -30,10 +31,11 @@ import {
   initTestDb,
   runMigrations,
 } from '../db/index.js';
-import { getMessagingGroupWithAgentCount } from '../db/messaging-groups.js';
+import { getMessagingGroupAgents, getMessagingGroupWithAgentCount } from '../db/messaging-groups.js';
 import { getSessionsByAgentGroup } from '../db/sessions.js';
 import { inboundDbPath } from '../mailbox/sqlite/paths.js';
 import { routeInbound } from '../router.js';
+import { sessionDir } from '../session-manager.js';
 import { createRelayAdapter, type RelayAdapter } from './relay.js';
 
 const SECRET = 'c'.repeat(64);
@@ -171,6 +173,57 @@ describe('relay → host router', () => {
     expect(session.messaging_group_id).not.toBe('mg-native');
     expect(inboxTexts('ag-dana', session.id)).toEqual(['hello']);
     expect(await getSessionsByAgentGroup('ag-other')).toHaveLength(0);
+  });
+
+  it("writes a relayed voice note into the session's inbox folder, as the native adapter's are", async () => {
+    const audio = Buffer.from('OggS not really opus');
+    const media = [
+      { kind: 'voice', mimeType: 'audio/ogg; codecs=opus', size: audio.length, data: audio.toString('base64') },
+    ];
+    expect(await post({ ...dm('M1', ''), media })).toBe(200);
+    await Promise.all(routed);
+
+    const [session] = await getSessionsByAgentGroup('ag-dana');
+    const db = new Database(inboundDbPath('ag-dana', session.id), { readonly: true });
+    const row = db.prepare('SELECT content FROM messages_in').get() as { content: string };
+    db.close();
+    const [att] = JSON.parse(row.content).attachments as Array<Record<string, unknown>>;
+    expect(att).toMatchObject({
+      type: 'voice',
+      isVoiceNote: true,
+      localPath: expect.stringMatching(/^inbox\/.+\/voice-\d+\.ogg$/),
+    });
+    expect(att.data).toBeUndefined(); // the file holds it, not the DB
+    expect(fs.readFileSync(path.join(sessionDir('ag-dana', session.id), att.localPath as string))).toEqual(audio);
+  });
+
+  // OPEN DECISION (clawhouse#68, "Open: group voice notes" in the PR body): a group voice note has
+  // no caption, so it can't match the group wiring's `\b{name}\b` pattern, and the wiring's
+  // `ignored_message_policy: 'drop'` throws it away. This pins today's behaviour. If relay group
+  // wirings move to `accumulate`, flip the last two assertions: a session exists and the row is
+  // stored, not triggering, with its attachment in the inbox.
+  it('drops a group voice note today: no caption, so no mention of the agent (open decision)', async () => {
+    const GROUP = '120363000000000000@g.us';
+    const audio = Buffer.from('OggS not really opus');
+    const media = [
+      { kind: 'voice', mimeType: 'audio/ogg; codecs=opus', size: audio.length, data: audio.toString('base64') },
+    ];
+    expect(await post({ ...dm('G1', ''), chat: { kind: 'group', jid: GROUP }, media })).toBe(200);
+    await Promise.all(routed);
+
+    const found = await getMessagingGroupWithAgentCount('whatsapp', GROUP, 'relay');
+    expect(await getMessagingGroupAgents(found!.mg.id)).toMatchObject([
+      {
+        agent_group_id: 'ag-dana',
+        engage_mode: 'pattern',
+        engage_pattern: '\\bdana\\b',
+        ignored_message_policy: 'drop',
+      },
+    ]);
+    // Dropped: no session, no row in any inbound.db, so nothing written to an inbox folder either.
+    const sessions = await getSessionsByAgentGroup('ag-dana');
+    expect(sessions).toHaveLength(0);
+    expect(sessions.flatMap((s) => inboxTexts('ag-dana', s.id))).toEqual([]);
   });
 
   it('routes nothing for a bad secret', async () => {
