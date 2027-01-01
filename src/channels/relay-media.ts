@@ -119,7 +119,7 @@ const KIND_EXT: Record<RelayMediaKind, string> = {
   sticker: 'webp',
 };
 
-const mb = (bytes: number) => `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+const mb = (bytes: number) => `${(bytes / (1024 * 1024)).toFixed(1)} MiB`;
 
 /** The note the agent reads for an attachment it doesn't get. Same wording as the native adapter for a failed download. */
 function omittedNote(
@@ -237,14 +237,26 @@ export function kindForMime(mime: string): RelayMediaKind {
   return INLINE[mime.split(';')[0].trim().toLowerCase()] ?? 'document';
 }
 
-/** One file as router media, or the note to send instead when it can't go. */
-export function toRelayMedia(file: OutboundFile): RelayOutboundMedia | string {
-  const fileName = sanitizeFileName(file.filename);
-  const label = fileName ?? 'a file';
+/** The note to send instead of a file that can't go (empty, over 16 MiB), else undefined. Reads only the size. */
+export function fileNotSentNote(file: OutboundFile): string | undefined {
+  const label = sanitizeFileName(file.filename) ?? 'a file';
   if (file.data.byteLength === 0) return `[${label} not sent: it is empty]`;
   if (file.data.byteLength > MAX_OUTBOUND_MEDIA_BYTES) {
-    return `[${label} not sent: ${mb(file.data.byteLength)} is over WhatsApp's 16 MB limit]`;
+    return `[${label} not sent: ${mb(file.data.byteLength)} is over WhatsApp's 16 MiB limit]`;
   }
+  return undefined;
+}
+
+/** The note for a file the router refused (400/413). */
+export function fileRefusedNote(file: OutboundFile): string {
+  return `[${sanitizeFileName(file.filename) ?? 'a file'} not sent]`;
+}
+
+/** One file as router media, base64-encoded, or the note to send instead when it can't go. */
+export function toRelayMedia(file: OutboundFile): RelayOutboundMedia | string {
+  const note = fileNotSentNote(file);
+  if (note) return note;
+  const fileName = sanitizeFileName(file.filename);
   const mimeType = mimeForFileName(file.filename);
   return {
     kind: kindForMime(mimeType),

@@ -3,6 +3,8 @@ import { describe, expect, it } from 'vitest';
 
 import {
   decodedLength,
+  fileNotSentNote,
+  fileRefusedNote,
   inboundAttachments,
   kindForMime,
   MAX_FILE_NAME_BYTES,
@@ -124,7 +126,7 @@ describe('inboundAttachments', () => {
   it('turns an omitted attachment into a note', () => {
     expect(one({ kind: 'video', mimeType: 'video/mp4', size: 40 * 1024 * 1024, omitted: 'too-large' })).toEqual({
       attachments: [],
-      notes: ['[video not received: too large (40.0 MB)]'],
+      notes: ['[video not received: too large (40.0 MiB)]'],
     });
     expect(one({ kind: 'document', mimeType: 'x/y', fileName: 'big.zip', omitted: 'too-large' }).notes).toEqual([
       '[document big.zip not received: too large]',
@@ -137,7 +139,7 @@ describe('inboundAttachments', () => {
   it('refuses media that decodes to over 25 MiB, with a note, and takes exactly 25 MiB', () => {
     const over = one({ kind: 'video', mimeType: 'video/mp4', data: zerosB64(MAX_INBOUND_MEDIA_BYTES + 1) });
     expect(over.attachments).toEqual([]);
-    expect(over.notes).toEqual(['[video not received: too large (25.0 MB)]']);
+    expect(over.notes).toEqual(['[video not received: too large (25.0 MiB)]']);
     const at = one({ kind: 'video', mimeType: 'video/mp4', data: zerosB64(MAX_INBOUND_MEDIA_BYTES) });
     expect(at.attachments[0].size).toBe(MAX_INBOUND_MEDIA_BYTES);
   });
@@ -174,11 +176,25 @@ describe('outbound media', () => {
 
   it('refuses a file over 16 MiB or an empty one with a note, and takes exactly 16 MiB', () => {
     expect(toRelayMedia({ filename: 'big.mp4', data: Buffer.alloc(MAX_OUTBOUND_MEDIA_BYTES + 1) })).toBe(
-      "[big.mp4 not sent: 16.0 MB is over WhatsApp's 16 MB limit]",
+      "[big.mp4 not sent: 16.0 MiB is over WhatsApp's 16 MiB limit]",
     );
     expect(toRelayMedia({ filename: 'e.txt', data: Buffer.alloc(0) })).toBe('[e.txt not sent: it is empty]');
     expect(toRelayMedia({ filename: 'max.mp4', data: Buffer.alloc(MAX_OUTBOUND_MEDIA_BYTES) })).toMatchObject({
       kind: 'video',
     });
+  });
+});
+
+describe('outbound file notes', () => {
+  it('checks a file by size alone: a note when it cannot go, undefined when it can', () => {
+    expect(fileNotSentNote({ filename: 'max.mp4', data: Buffer.alloc(MAX_OUTBOUND_MEDIA_BYTES) })).toBeUndefined();
+    expect(fileNotSentNote({ filename: 'big.mp4', data: Buffer.alloc(MAX_OUTBOUND_MEDIA_BYTES + 1) })).toBe(
+      "[big.mp4 not sent: 16.0 MiB is over WhatsApp's 16 MiB limit]",
+    );
+  });
+
+  it('names a refused file, or says "a file" without a usable name', () => {
+    expect(fileRefusedNote({ filename: 'dir/chart.png', data: Buffer.from('x') })).toBe('[chart.png not sent]');
+    expect(fileRefusedNote({ filename: '', data: Buffer.from('x') })).toBe('[a file not sent]');
   });
 });

@@ -70,6 +70,8 @@ import { resolveUnknownSenderPolicy, resolveWiringDefaults } from './channel-def
 import { registerChannelAdapter } from './channel-registry.js';
 import { formatForWhatsApp } from './relay-format.js';
 import {
+  fileNotSentNote,
+  fileRefusedNote,
   inboundAttachments,
   MAX_CAPTION,
   parseInboundMedia,
@@ -423,6 +425,11 @@ export function createRelayAdapter(cfg: RelayConfig): RelayAdapter {
    * the same deliveryId.
    */
   function sendToRouter(jid: string, out: RelayOutboundBody, deliveryId?: string): Promise<string | undefined> {
+    return postToRouter(jid, out, deliveryId).then((id) => id ?? undefined);
+  }
+
+  /** sendToRouter, telling a refusal (400/413: null) from a 2xx without an id (undefined). */
+  function postToRouter(jid: string, out: RelayOutboundBody, deliveryId?: string): Promise<string | null | undefined> {
     // The secret goes only to a listener the router owns.
     cfg.checkRouter?.(routerPort);
     const body = JSON.stringify({ v: 1, tenant: cfg.tenant, chat: { jid }, ...out, ...(deliveryId && { deliveryId }) });
@@ -454,7 +461,7 @@ export function createRelayAdapter(cfg: RelayConfig): RelayAdapter {
               deliveryId,
               bytes: Buffer.byteLength(body),
             });
-            return resolve(undefined);
+            return resolve(null);
           }
           const chunks: Buffer[] = [];
           res.on('data', (c: Buffer) => chunks.push(c));
@@ -484,6 +491,11 @@ export function createRelayAdapter(cfg: RelayConfig): RelayAdapter {
    * for a caption goes first, on its own. Each request has its own
    * deliveryId, derived from the message's, so a retry of the whole reply
    * sends every part once. Resolves with the first part's message id.
+   *
+   * Files are checked by size up front and base64-encoded one at a time, as
+   * each part goes, so a reply never holds every file's base64 at once. If the
+   * router refuses the captioned part (400/413), the caption goes on its own
+   * with a note, so the text isn't lost with the file.
    */
   async function sendFiles(
     jid: string,
@@ -491,23 +503,38 @@ export function createRelayAdapter(cfg: RelayConfig): RelayAdapter {
     files: OutboundFile[],
     deliveryId?: string,
   ): Promise<string | undefined> {
-    const media: RelayOutboundMedia[] = [];
+    const sendable: OutboundFile[] = [];
     const notes: string[] = [];
     for (const f of files) {
-      const m = toRelayMedia(f);
-      if (typeof m === 'string') notes.push(m);
-      else media.push(m);
+      const note = fileNotSentNote(f);
+      if (note) notes.push(note);
+      else sendable.push(f);
     }
     if (notes.length) log.warn('Relay: files not sent', { jid, deliveryId, notSent: notes.length });
     const body = withNotes(text ? formatForWhatsApp(text) : '', notes);
-    const captioned = !!body && media.length > 0 && body.length <= MAX_CAPTION;
-    const parts: RelayOutboundBody[] = [];
+    const captioned = !!body && sendable.length > 0 && body.length <= MAX_CAPTION;
+    const parts: Array<{ text?: string; file?: OutboundFile }> = [];
     if (body && !captioned) parts.push({ text: body });
-    media.forEach((m, i) => parts.push(captioned && i === 0 ? { text: body, media: m } : { media: m }));
+    sendable.forEach((file, i) => parts.push(captioned && i === 0 ? { text: body, file } : { file }));
     let first: string | undefined;
     for (const [i, part] of parts.entries()) {
-      const id = await sendToRouter(jid, part, deliveryId && (i === 0 ? deliveryId : `${deliveryId}:${i}`));
-      if (i === 0) first = id;
+      const partId = deliveryId && (i === 0 ? deliveryId : `${deliveryId}:${i}`);
+      let out: RelayOutboundBody = { ...(part.text && { text: part.text }) };
+      if (part.file) {
+        const media: RelayOutboundMedia | string = toRelayMedia(part.file);
+        if (typeof media === 'string') throw new Error('relay: a checked file failed its check'); // unreachable
+        out = { ...out, media };
+      }
+      let id = await postToRouter(jid, out, partId);
+      if (id === null && part.file && part.text) {
+        // The captioned file was refused: send the text alone, with a note for the file.
+        id = await postToRouter(
+          jid,
+          { text: withNotes(part.text, [fileRefusedNote(part.file)]) },
+          partId && `${partId}:text`,
+        );
+      }
+      if (i === 0) first = id ?? undefined;
     }
     return first;
   }

@@ -50,6 +50,8 @@ let routerPort: number;
 let routerHits: RouterHit[] = [];
 /** What the stand-in answers once the request passes its checks; 'reset' drops the connection after the headers. */
 let routerStatus: number | 'reset' = 200;
+/** Per-request statuses, used in order (then routerStatus) for requests whose body is read. */
+let routerStatusSeq: number[] = [];
 /** Requests refused before the body was read, as the real router refuses them. */
 let routerRefused: Array<{ status: number; tenant?: string }> = [];
 
@@ -64,7 +66,7 @@ beforeAll(async () => {
     if (tenant !== 't1' || req.headers.authorization !== `Bearer ${SECRET}`) return refuse(401);
     if (routerStatus === 'reset') return req.socket.destroy();
     if (routerStatus === 408 || routerStatus === 413) return refuse(routerStatus);
-    const status = routerStatus;
+    const status = routerStatusSeq.shift() ?? routerStatus;
     const chunks: Buffer[] = [];
     req.on('data', (c: Buffer) => chunks.push(c));
     req.on('end', () => {
@@ -113,6 +115,7 @@ beforeEach(async () => {
   routerHits = [];
   routerRefused = [];
   routerStatus = 200;
+  routerStatusSeq = [];
   inbound = [];
   actions = [];
   checked = [];
@@ -355,7 +358,7 @@ describe('relay inbound (router → tenant)', () => {
   it('tells the agent about media the router omitted, or that decodes to over 25 MiB', async () => {
     const omitted = [{ kind: 'video', mimeType: 'video/mp4', size: 40 * 1024 * 1024, omitted: 'too-large' }];
     expect(await post(dm({ text: 'watch', media: omitted }))).toBe(200);
-    expect(inbound[0].message.content).toMatchObject({ text: 'watch\n[video not received: too large (40.0 MB)]' });
+    expect(inbound[0].message.content).toMatchObject({ text: 'watch\n[video not received: too large (40.0 MiB)]' });
     expect((inbound[0].message.content as Record<string, unknown>).attachments).toBeUndefined();
 
     const failed = [{ kind: 'image', mimeType: 'image/jpeg', omitted: 'download-failed' }];
@@ -776,7 +779,51 @@ describe('relay outbound (tenant → router)', () => {
     });
     expect(routerHits).toHaveLength(1);
     expect(routerHits[0].body.media).toBeUndefined();
-    expect(routerHits[0].body.text).toBe("the video\n[big.mp4 not sent: 16.0 MB is over WhatsApp's 16 MB limit]");
+    expect(routerHits[0].body.text).toBe("the video\n[big.mp4 not sent: 16.0 MiB is over WhatsApp's 16 MiB limit]");
+  });
+
+  it('rejects a multi-file reply when a later part fails, and a redelivery sends the same part ids', async () => {
+    const reply = {
+      kind: 'chat' as const,
+      content: { text: 'two' },
+      files: [
+        { filename: 'a.pdf', data: Buffer.from('a') },
+        { filename: 'b.pdf', data: Buffer.from('b') },
+      ],
+      deliveryId: 'sess-1:23',
+    };
+    routerStatusSeq = [200, 503];
+    await expect(adapter.deliver('1@s.whatsapp.net', null, reply)).rejects.toThrow(/503/);
+    expect(await adapter.deliver('1@s.whatsapp.net', null, reply)).toBe('WA-1');
+    expect(routerHits.map((h) => h.body.deliveryId)).toEqual(['sess-1:23', 'sess-1:23:1', 'sess-1:23', 'sess-1:23:1']);
+  });
+
+  it('sends no derived part ids for a reply without a deliveryId', async () => {
+    await adapter.deliver('1@s.whatsapp.net', null, {
+      kind: 'chat',
+      content: { text: 'two' },
+      files: [
+        { filename: 'a.pdf', data: Buffer.from('a') },
+        { filename: 'b.pdf', data: Buffer.from('b') },
+      ],
+    });
+    expect(routerHits).toHaveLength(2);
+    expect(routerHits.map((h) => h.body.deliveryId)).toEqual([undefined, undefined]);
+  });
+
+  it('sends the caption on its own with a note when the router refuses the captioned file', async () => {
+    routerStatusSeq = [400];
+    const id = await adapter.deliver('1@s.whatsapp.net', null, {
+      kind: 'chat',
+      content: { text: 'your **chart**' },
+      files: [{ filename: 'chart.png', data: Buffer.from('png') }],
+      deliveryId: 'sess-1:24',
+    });
+    expect(id).toBe('WA-1');
+    expect(routerHits.map((h) => [h.body.text, h.body.media !== undefined, h.body.deliveryId])).toEqual([
+      ['your *chart*', true, 'sess-1:24'],
+      ['your *chart*\n[chart.png not sent]', false, 'sess-1:24:text'],
+    ]);
   });
 
   it('skips operations it has no wire for (reactions)', async () => {
