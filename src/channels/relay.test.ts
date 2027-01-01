@@ -32,6 +32,7 @@ import {
   procListenerCheck,
   relayConfigFromEnv,
   type RelayAdapter,
+  TENANT_HEADER,
 } from './relay.js';
 
 const SECRET = 'a'.repeat(64);
@@ -39,21 +40,37 @@ const SECRET = 'a'.repeat(64);
 // --- A stand-in for the router's outbound listener -----------------------
 
 interface RouterHit {
+  tenant?: string;
   auth?: string;
   body: Record<string, unknown>;
 }
 let router: http.Server;
 let routerPort: number;
 let routerHits: RouterHit[] = [];
-let routerStatus = 200;
+/** What the stand-in answers once the request passes its checks; 'reset' drops the connection after the headers. */
+let routerStatus: number | 'reset' = 200;
+/** Requests refused before the body was read, as the real router refuses them. */
+let routerRefused: Array<{ status: number; tenant?: string }> = [];
 
+/** Like the router's outbound.ts: X-Clawhouse-Tenant and the bearer are checked before any body is read. */
 beforeAll(async () => {
   router = http.createServer((req, res) => {
+    const tenant = req.headers[TENANT_HEADER] as string | undefined;
+    const refuse = (status: number) => {
+      routerRefused.push({ status, tenant });
+      res.writeHead(status, { 'content-type': 'application/json', connection: 'close' }).end('{}', () => req.destroy());
+    };
+    if (tenant !== 't1' || req.headers.authorization !== `Bearer ${SECRET}`) return refuse(401);
+    if (routerStatus === 'reset') return req.socket.destroy();
+    if (routerStatus === 408 || routerStatus === 413) return refuse(routerStatus);
+    const status = routerStatus;
     const chunks: Buffer[] = [];
     req.on('data', (c: Buffer) => chunks.push(c));
     req.on('end', () => {
-      routerHits.push({ auth: req.headers.authorization, body: JSON.parse(Buffer.concat(chunks).toString()) });
-      res.writeHead(routerStatus, { 'content-type': 'application/json' }).end(JSON.stringify({ id: 'WA-1' }));
+      const body = JSON.parse(Buffer.concat(chunks).toString()) as Record<string, unknown>;
+      routerHits.push({ tenant, auth: req.headers.authorization, body });
+      if (body.tenant !== undefined && body.tenant !== tenant) return res.writeHead(400).end('{}');
+      res.writeHead(status, { 'content-type': 'application/json' }).end(JSON.stringify({ id: 'WA-1' }));
     });
   });
   await new Promise<void>((r) => router.listen(0, '127.0.0.1', r));
@@ -89,6 +106,7 @@ beforeEach(async () => {
     created_at: new Date().toISOString(),
   });
   routerHits = [];
+  routerRefused = [];
   routerStatus = 200;
   inbound = [];
   actions = [];
@@ -244,7 +262,7 @@ describe('relay inbound (router → tenant)', () => {
     expect(inbound).toHaveLength(1);
   });
 
-  it('carries a media body well over 1 MB, delivering the caption (media itself waits for #47)', async () => {
+  it('carries a media body well over 1 MB, delivering the caption (media itself waits for clawhouse#68)', async () => {
     const media = [{ kind: 'image', mimeType: 'image/jpeg', size: 3_000_000, data: 'A'.repeat(4_000_000) }];
     expect(await post(dm({ text: 'look', media }))).toBe(200);
     expect(inbound).toHaveLength(1);
@@ -368,7 +386,7 @@ describe('relay remap (router moves a chat to another agent of this tenant)', ()
 });
 
 describe('relay outbound (tenant → router)', () => {
-  it('POSTs a reply to the router with the bearer, formatted for WhatsApp, after the listener check', async () => {
+  it('POSTs a reply to the router with the tenant header and bearer, formatted for WhatsApp, after the listener check', async () => {
     const id = await adapter.deliver('972501234567@s.whatsapp.net', null, {
       kind: 'chat',
       content: { text: 'Hi **Dana**' },
@@ -376,8 +394,10 @@ describe('relay outbound (tenant → router)', () => {
     });
     expect(id).toBe('WA-1');
     expect(checked).toEqual([routerPort]);
+    expect(routerRefused).toEqual([]);
     expect(routerHits).toEqual([
       {
+        tenant: 't1',
         auth: `Bearer ${SECRET}`,
         body: {
           v: 1,
@@ -405,6 +425,74 @@ describe('relay outbound (tenant → router)', () => {
       adapter.deliver('972501234567@s.whatsapp.net', null, { kind: 'chat', content: { text: 'x' } }),
     ).rejects.toThrow(/uid 1001/);
     expect(routerHits).toHaveLength(0);
+  });
+
+  it('is refused by the router without the X-Clawhouse-Tenant header, bearer or not', async () => {
+    // The request the adapter sent before relay wire v1 named its tenant: bearer only.
+    const status = await new Promise<number>((resolve, reject) => {
+      const body = JSON.stringify({ v: 1, tenant: 't1', chat: { jid: '1@s.whatsapp.net' }, text: 'x' });
+      const req = http.request(
+        {
+          host: '127.0.0.1',
+          port: routerPort,
+          path: '/v1/outbound',
+          method: 'POST',
+          agent: false,
+          headers: { 'content-type': 'application/json', authorization: `Bearer ${SECRET}` },
+        },
+        (res) => {
+          res.resume();
+          resolve(res.statusCode ?? 0);
+        },
+      );
+      req.on('error', reject);
+      req.end(body);
+    });
+    expect(status).toBe(401);
+    expect(routerRefused).toEqual([{ status: 401, tenant: undefined }]);
+    expect(routerHits).toHaveLength(0);
+    // The adapter's own request carries it and gets through.
+    await adapter.deliver('1@s.whatsapp.net', null, { kind: 'chat', content: { text: 'x' } });
+    expect(routerHits).toMatchObject([{ tenant: 't1', body: { tenant: 't1' } }]);
+  });
+
+  it('is refused when the header names another tenant', async () => {
+    await adapter.teardown();
+    adapter = createRelayAdapter({
+      port: 0,
+      secret: SECRET,
+      routerUrl: `http://127.0.0.1:${routerPort}`,
+      tenant: 't9',
+    });
+    await expect(adapter.deliver('1@s.whatsapp.net', null, { kind: 'chat', content: { text: 'x' } })).rejects.toThrow(
+      /401/,
+    );
+    expect(routerRefused).toEqual([{ status: 401, tenant: 't9' }]);
+  });
+
+  it.each([408, 502, 503, 'reset' as const])(
+    'throws on %s so the host retries, with the same deliveryId',
+    async (answer) => {
+      routerStatus = answer;
+      const msg = { kind: 'chat', content: { text: 'x' }, deliveryId: 'sess-1:9' } as const;
+      await expect(adapter.deliver('1@s.whatsapp.net', null, msg)).rejects.toThrow(
+        answer === 'reset' ? /socket hang up|ECONNRESET/ : new RegExp(String(answer)),
+      );
+      routerStatus = 200;
+      expect(await adapter.deliver('1@s.whatsapp.net', null, msg)).toBe('WA-1');
+      expect(routerHits.at(-1)?.body.deliveryId).toBe('sess-1:9');
+    },
+  );
+
+  it('drops a reply the router refuses as too large (413) instead of retrying it', async () => {
+    routerStatus = 413;
+    const id = await adapter.deliver('1@s.whatsapp.net', null, {
+      kind: 'chat',
+      content: { text: 'x' },
+      deliveryId: 'sess-1:10',
+    });
+    expect(id).toBeUndefined();
+    expect(routerRefused).toEqual([{ status: 413, tenant: 't1' }]);
   });
 
   it('throws when the router refuses, so the host retries', async () => {
