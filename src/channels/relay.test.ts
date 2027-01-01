@@ -301,20 +301,87 @@ describe('relay inbound (router → tenant)', () => {
     expect(inbound).toHaveLength(1);
   });
 
-  it('carries a media body well over 1 MB, delivering the caption (media itself waits for clawhouse#68)', async () => {
+  it('carries a media body well over 1 MB, handing the caption and the attachment to the host', async () => {
     const media = [{ kind: 'image', mimeType: 'image/jpeg', size: 3_000_000, data: 'A'.repeat(4_000_000) }];
     expect(await post(dm({ text: 'look', media }))).toBe(200);
     expect(inbound).toHaveLength(1);
-    expect(inbound[0].message.content).toMatchObject({ text: 'look' });
+    const content = inbound[0].message.content as { text: string; attachments: Array<Record<string, unknown>> };
+    expect(content.text).toBe('look');
+    expect(content.attachments).toHaveLength(1);
+    expect(content.attachments[0]).toMatchObject({ type: 'image', mimeType: 'image/jpeg', size: 3_000_000 });
+    expect(content.attachments[0].name).toMatch(/^image-\d+\.jpg$/);
+    expect(content.attachments[0].data).toBe(media[0].data);
   });
 
-  it('accepts media without a caption, provisions the chat, but hands nothing to the agent yet', async () => {
-    const media = [{ kind: 'voice', mimeType: 'audio/ogg', size: 3, data: 'AAAA' }];
+  it('hands a voice note without a caption to the host as the native adapter does: type voice, voice-<ts>.ogg', async () => {
+    const data = Buffer.from('OggS voice').toString('base64');
+    const media = [{ kind: 'voice', mimeType: 'audio/ogg; codecs=opus', size: 10, data }];
     expect(await post(dm({ text: '', media }))).toBe(200);
-    expect(inbound).toHaveLength(0);
     expect(await getMessagingGroupWithAgentCount('whatsapp', '972501234567@s.whatsapp.net', 'relay')).toMatchObject({
       agentCount: 1,
     });
+    expect(inbound).toHaveLength(1);
+    const content = inbound[0].message.content as { text: string; senderName: string; attachments: unknown[] };
+    expect(content.text).toBe('');
+    expect(content.senderName).toBe('Dana');
+    expect(content.attachments).toEqual([
+      {
+        type: 'voice',
+        name: expect.stringMatching(/^voice-\d+\.ogg$/),
+        mimeType: 'audio/ogg; codecs=opus',
+        data,
+        size: 10,
+        isVoiceNote: true,
+      },
+    ]);
+  });
+
+  it('attributes a voice note in a group to its sender', async () => {
+    const media = [{ kind: 'voice', mimeType: 'audio/ogg', size: 3, data: 'AAAA' }];
+    const chat = { kind: 'group', jid: '120363000000000000@g.us', name: 'Family' };
+    expect(await post(dm({ chat, text: '', media }))).toBe(200);
+    expect(inbound).toHaveLength(1);
+    expect(inbound[0].message.content).toMatchObject({ senderName: 'Dana', attachments: [{ type: 'voice' }] });
+  });
+
+  it('keeps a document name inside the inbox folder', async () => {
+    const media = [
+      { kind: 'document', mimeType: 'application/pdf', fileName: '../../../etc/cron.d/x.pdf', size: 3, data: 'AAAA' },
+    ];
+    expect(await post(dm({ text: '', media }))).toBe(200);
+    expect(inbound[0].message.content).toMatchObject({ attachments: [{ type: 'document', name: 'x.pdf' }] });
+  });
+
+  it('tells the agent about media the router omitted, or that decodes to over 25 MiB', async () => {
+    const omitted = [{ kind: 'video', mimeType: 'video/mp4', size: 40 * 1024 * 1024, omitted: 'too-large' }];
+    expect(await post(dm({ text: 'watch', media: omitted }))).toBe(200);
+    expect(inbound[0].message.content).toMatchObject({ text: 'watch\n[video not received: too large (40.0 MB)]' });
+    expect((inbound[0].message.content as Record<string, unknown>).attachments).toBeUndefined();
+
+    const failed = [{ kind: 'image', mimeType: 'image/jpeg', omitted: 'download-failed' }];
+    expect(await post(dm({ id: 'MSG-2', text: '', media: failed }))).toBe(200);
+    expect(inbound[1].message.content).toMatchObject({ text: '[image could not be downloaded]' });
+
+    const big = [
+      { kind: 'video', mimeType: 'video/mp4', size: 1, data: 'A'.repeat((Math.floor((25 * 1024 * 1024) / 3) + 1) * 4) },
+    ];
+    expect(await post(dm({ id: 'MSG-3', text: '', media: big }))).toBe(200);
+    expect(inbound[2].message.content).toMatchObject({
+      text: expect.stringMatching(/^\[video not received: too large/),
+    });
+    expect((inbound[2].message.content as Record<string, unknown>).attachments).toBeUndefined();
+  });
+
+  it('never takes a message with media as the answer to a question', async () => {
+    await post(dm());
+    await adapter.deliver('972501234567@s.whatsapp.net', null, {
+      kind: 'chat',
+      content: { type: 'ask_question', questionId: 'q-1', title: 'Go?', question: 'Ship it', options: ['Yes', 'No'] },
+    });
+    const media = [{ kind: 'image', mimeType: 'image/jpeg', size: 3, data: 'AAAA' }];
+    expect(await post(dm({ id: 'MSG-9', text: '/yes q-1', media }))).toBe(200);
+    expect(actions).toHaveLength(0);
+    expect(inbound).toHaveLength(2);
   });
 
   it('answers 413 to a body over the limit', async () => {
@@ -361,7 +428,21 @@ describe('relay inbound parsing', () => {
     expect(parseInbound(body({ text: '' }))).toBe(400);
     expect(parseInbound(body({ text: '', media: [] }))).toBe(400);
     expect(parseInbound(body({ text: '', media: 'x' }))).toBe(400);
-    expect(parseInbound(body({ text: '', media: [{ kind: 'voice' }] }))).not.toBe(400);
+    expect(parseInbound(body({ text: '', media: [{ kind: 'voice', mimeType: 'audio/ogg', data: 'AAAA' }] }))).not.toBe(
+      400,
+    );
+  });
+
+  it('refuses a media entry that breaks the wire', () => {
+    for (const e of [
+      { kind: 'voice' },
+      { kind: 'gif', mimeType: 'image/gif', data: 'AAAA' },
+      { kind: 'voice', mimeType: 'audio/ogg', data: 'not base64' },
+      { kind: 'voice', mimeType: 'audio/ogg', omitted: 'lost' },
+      { kind: 'voice', mimeType: 'audio/ogg', data: 'AAAA', omitted: 'too-large' },
+    ]) {
+      expect(parseInbound(body({ text: 'x', media: [e] }))).toBe(400);
+    }
   });
 
   it('caps every field', () => {
@@ -619,6 +700,83 @@ describe('relay outbound (tenant → router)', () => {
     expect(routerHits).toHaveLength(2);
     expect(String(routerHits[1].body.text)).toMatch(/2 requests are waiting[\s\S]*q-1[\s\S]*q-2/);
     expect(actions).toHaveLength(0);
+  });
+
+  it('sends a file as media, the text as its caption, formatted for WhatsApp', async () => {
+    const id = await adapter.deliver('972501234567@s.whatsapp.net', null, {
+      kind: 'chat',
+      content: { text: 'Your **chart**' },
+      files: [{ filename: 'chart.png', data: Buffer.from('png') }],
+      deliveryId: 'sess-1:20',
+    });
+    expect(id).toBe('WA-1');
+    expect(routerHits.map((h) => h.body)).toEqual([
+      {
+        v: 1,
+        tenant: 't1',
+        chat: { jid: '972501234567@s.whatsapp.net' },
+        text: 'Your *chart*',
+        media: {
+          kind: 'image',
+          mimeType: 'image/png',
+          data: Buffer.from('png').toString('base64'),
+          fileName: 'chart.png',
+        },
+        deliveryId: 'sess-1:20',
+      },
+    ]);
+  });
+
+  it('sends several files as one request each, the caption on the first, each with its own delivery id', async () => {
+    await adapter.deliver('1@s.whatsapp.net', null, {
+      kind: 'chat',
+      content: { text: 'two' },
+      files: [
+        { filename: 'a.pdf', data: Buffer.from('a') },
+        { filename: 'b.mp3', data: Buffer.from('b') },
+      ],
+      deliveryId: 'sess-1:21',
+    });
+    expect(routerHits.map((h) => [h.body.text, (h.body.media as { kind: string }).kind, h.body.deliveryId])).toEqual([
+      ['two', 'document', 'sess-1:21'],
+      [undefined, 'audio', 'sess-1:21:1'],
+    ]);
+  });
+
+  it('sends a file without text as bare media', async () => {
+    await adapter.deliver('1@s.whatsapp.net', null, {
+      kind: 'chat',
+      content: { text: '' },
+      files: [{ filename: 'v.mp4', data: Buffer.from('v') }],
+    });
+    expect(routerHits).toHaveLength(1);
+    expect(routerHits[0].body.text).toBeUndefined();
+    expect(routerHits[0].body.media).toMatchObject({ kind: 'video', mimeType: 'video/mp4' });
+  });
+
+  it('sends text over the caption limit as its own message before the media', async () => {
+    const long = 'x'.repeat(5000);
+    await adapter.deliver('1@s.whatsapp.net', null, {
+      kind: 'chat',
+      content: { text: long },
+      files: [{ filename: 'a.png', data: Buffer.from('a') }],
+      deliveryId: 'sess-1:22',
+    });
+    expect(routerHits.map((h) => [h.body.text, h.body.media !== undefined, h.body.deliveryId])).toEqual([
+      [long, false, 'sess-1:22'],
+      [undefined, true, 'sess-1:22:1'],
+    ]);
+  });
+
+  it('sends the text and a note instead of a file over 16 MiB', async () => {
+    await adapter.deliver('1@s.whatsapp.net', null, {
+      kind: 'chat',
+      content: { text: 'the video' },
+      files: [{ filename: 'big.mp4', data: Buffer.alloc(16 * 1024 * 1024 + 1) }],
+    });
+    expect(routerHits).toHaveLength(1);
+    expect(routerHits[0].body.media).toBeUndefined();
+    expect(routerHits[0].body.text).toBe("the video\n[big.mp4 not sent: 16.0 MB is over WhatsApp's 16 MB limit]");
   });
 
   it('skips operations it has no wire for (reactions)', async () => {

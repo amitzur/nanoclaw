@@ -8,6 +8,7 @@
 import Database from 'better-sqlite3';
 import fs from 'fs';
 import http from 'http';
+import path from 'path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const { TEST_DIR } = vi.hoisted(() => ({ TEST_DIR: `/tmp/nanoclaw-relay-host-test-${process.pid}` }));
@@ -34,6 +35,7 @@ import { getMessagingGroupWithAgentCount } from '../db/messaging-groups.js';
 import { getSessionsByAgentGroup } from '../db/sessions.js';
 import { inboundDbPath } from '../mailbox/sqlite/paths.js';
 import { routeInbound } from '../router.js';
+import { sessionDir } from '../session-manager.js';
 import { createRelayAdapter, type RelayAdapter } from './relay.js';
 
 const SECRET = 'c'.repeat(64);
@@ -171,6 +173,28 @@ describe('relay → host router', () => {
     expect(session.messaging_group_id).not.toBe('mg-native');
     expect(inboxTexts('ag-dana', session.id)).toEqual(['hello']);
     expect(await getSessionsByAgentGroup('ag-other')).toHaveLength(0);
+  });
+
+  it("writes a relayed voice note into the session's inbox folder, as the native adapter's are", async () => {
+    const audio = Buffer.from('OggS not really opus');
+    const media = [
+      { kind: 'voice', mimeType: 'audio/ogg; codecs=opus', size: audio.length, data: audio.toString('base64') },
+    ];
+    expect(await post({ ...dm('M1', ''), media })).toBe(200);
+    await Promise.all(routed);
+
+    const [session] = await getSessionsByAgentGroup('ag-dana');
+    const db = new Database(inboundDbPath('ag-dana', session.id), { readonly: true });
+    const row = db.prepare('SELECT content FROM messages_in').get() as { content: string };
+    db.close();
+    const [att] = JSON.parse(row.content).attachments as Array<Record<string, unknown>>;
+    expect(att).toMatchObject({
+      type: 'voice',
+      isVoiceNote: true,
+      localPath: expect.stringMatching(/^inbox\/.+\/voice-\d+\.ogg$/),
+    });
+    expect(att.data).toBeUndefined(); // the file holds it, not the DB
+    expect(fs.readFileSync(path.join(sessionDir('ag-dana', session.id), att.localPath as string))).toEqual(audio);
   });
 
   it('routes nothing for a bad secret', async () => {
