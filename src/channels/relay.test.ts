@@ -15,9 +15,24 @@ vi.mock('../config.js', async () => {
 });
 
 import { closeDb, createAgentGroup, initTestDb, runMigrations } from '../db/index.js';
-import { getMessagingGroupAgents, getMessagingGroupWithAgentCount } from '../db/messaging-groups.js';
+import {
+  createMessagingGroupAgent,
+  deleteMessagingGroupAgent,
+  getMessagingGroupAgents,
+  getMessagingGroupWithAgentCount,
+} from '../db/messaging-groups.js';
+import { getDestinationByTarget } from '../modules/agent-to-agent/db/agent-destinations.js';
 import type { InboundMessage } from './adapter.js';
-import { createRelayAdapter, listenerUids, procListenerCheck, relayConfigFromEnv, type RelayAdapter } from './relay.js';
+import {
+  createRelayAdapter,
+  FIELD_MAX,
+  listenerUids,
+  MAX_BODY,
+  parseInbound,
+  procListenerCheck,
+  relayConfigFromEnv,
+  type RelayAdapter,
+} from './relay.js';
 
 const SECRET = 'a'.repeat(64);
 
@@ -52,6 +67,8 @@ let adapter: RelayAdapter;
 let inbound: Array<{ platformId: string; message: InboundMessage }>;
 let actions: Array<{ questionId: string; value: string; user: string }>;
 let checked: number[];
+/** Set to make the host's onInbound throw once. */
+let inboundFailsOnce: Error | null;
 
 beforeEach(async () => {
   fs.rmSync(TEST_DIR, { recursive: true, force: true });
@@ -64,11 +81,19 @@ beforeEach(async () => {
     agent_provider: null,
     created_at: new Date().toISOString(),
   });
+  await createAgentGroup({
+    id: 'ag-2',
+    name: 't2',
+    folder: 'cli-with-t2',
+    agent_provider: null,
+    created_at: new Date().toISOString(),
+  });
   routerHits = [];
   routerStatus = 200;
   inbound = [];
   actions = [];
   checked = [];
+  inboundFailsOnce = null;
   adapter = createRelayAdapter({
     port: 0,
     secret: SECRET,
@@ -80,6 +105,11 @@ beforeEach(async () => {
   });
   await adapter.setup({
     onInbound: (platformId, _thread, message) => {
+      if (inboundFailsOnce) {
+        const err = inboundFailsOnce;
+        inboundFailsOnce = null;
+        throw err;
+      }
       inbound.push({ platformId, message });
     },
     onInboundEvent: () => {},
@@ -205,6 +235,136 @@ describe('relay inbound (router → tenant)', () => {
   it('answers 404 on any other path', async () => {
     expect(await post(dm(), `Bearer ${SECRET}`, '/v1/other')).toBe(404);
   });
+
+  it('lets the same id through again when the host fails to take it', async () => {
+    inboundFailsOnce = new Error('host down');
+    expect(await post(dm())).toBe(500);
+    expect(inbound).toHaveLength(0);
+    expect(await post(dm())).toBe(200);
+    expect(inbound).toHaveLength(1);
+  });
+
+  it('carries a media body well over 1 MB, delivering the caption (media itself waits for #47)', async () => {
+    const media = [{ kind: 'image', mimeType: 'image/jpeg', size: 3_000_000, data: 'A'.repeat(4_000_000) }];
+    expect(await post(dm({ text: 'look', media }))).toBe(200);
+    expect(inbound).toHaveLength(1);
+    expect(inbound[0].message.content).toMatchObject({ text: 'look' });
+  });
+
+  it('accepts media without a caption, provisions the chat, but hands nothing to the agent yet', async () => {
+    const media = [{ kind: 'voice', mimeType: 'audio/ogg', size: 3, data: 'AAAA' }];
+    expect(await post(dm({ text: '', media }))).toBe(200);
+    expect(inbound).toHaveLength(0);
+    expect(await getMessagingGroupWithAgentCount('whatsapp', '972501234567@s.whatsapp.net', 'relay')).toMatchObject({
+      agentCount: 1,
+    });
+  });
+
+  it('answers 413 to a body over the limit', async () => {
+    const status = await new Promise<number | 'reset'>((resolve) => {
+      const req = http.request(
+        {
+          host: '127.0.0.1',
+          port: adapter.port(),
+          path: '/v1/inbound',
+          method: 'POST',
+          agent: false,
+          headers: { authorization: `Bearer ${SECRET}` },
+        },
+        (res) => {
+          res.resume();
+          resolve(res.statusCode ?? 0);
+        },
+      );
+      req.on('error', () => resolve('reset'));
+      req.end(Buffer.alloc(MAX_BODY + 1, 'a'));
+    });
+    expect([413, 'reset']).toContain(status);
+    expect(inbound).toHaveLength(0);
+  });
+});
+
+describe('relay inbound parsing', () => {
+  const body = (over: Record<string, unknown>) => JSON.stringify(dm(over));
+
+  it('accepts the router shape', () => {
+    expect(parseInbound(body({}))).toMatchObject({ id: 'MSG-1', text: 'hello' });
+    expect(parseInbound(body({ timestamp: '2027-01-01T10:00:00Z' }))).not.toBe(400);
+    expect(parseInbound(body({ timestamp: '2027-01-01T12:00:00+02:00' }))).not.toBe(400);
+  });
+
+  it('refuses a timestamp that is not ISO 8601 with a zone', () => {
+    for (const timestamp of ['yesterday', '2027-01-01', '2027-01-01T10:00:00', '2027-13-45T99:00:00Z', 1735725600]) {
+      expect(parseInbound(body({ timestamp }))).toBe(400);
+    }
+  });
+
+  it('refuses empty text unless media comes with it, and a media that is not a non-empty list', () => {
+    expect(parseInbound(body({ text: '' }))).toBe(400);
+    expect(parseInbound(body({ text: '', media: [] }))).toBe(400);
+    expect(parseInbound(body({ text: '', media: 'x' }))).toBe(400);
+    expect(parseInbound(body({ text: '', media: [{ kind: 'voice' }] }))).not.toBe(400);
+  });
+
+  it('caps every field', () => {
+    const long = (n: number) => 'x'.repeat(n + 1);
+    const jid = (n: number) => `${'1'.repeat(n + 1 - '@s.whatsapp.net'.length)}@s.whatsapp.net`;
+    const sender = { phone: '972501234567', jid: '972501234567@s.whatsapp.net', name: 'Dana' };
+    expect(parseInbound(body({ id: long(FIELD_MAX.id) }))).toBe(400);
+    expect(parseInbound(body({ agent: long(FIELD_MAX.agent) }))).toBe(400);
+    expect(parseInbound(body({ text: long(FIELD_MAX.text) }))).toBe(400);
+    expect(parseInbound(body({ text: 'x'.repeat(FIELD_MAX.text) }))).not.toBe(400);
+    expect(parseInbound(body({ chat: { kind: 'dm', jid: jid(FIELD_MAX.jid) } }))).toBe(400);
+    expect(parseInbound(body({ sender: { ...sender, phone: long(FIELD_MAX.phone) } }))).toBe(400);
+    expect(parseInbound(body({ sender: { ...sender, jid: jid(FIELD_MAX.jid) } }))).toBe(400);
+    expect(parseInbound(body({ sender: { ...sender, name: long(FIELD_MAX.name) } }))).toBe(400);
+  });
+});
+
+describe('relay remap (router moves a chat to another agent of this tenant)', () => {
+  const JID = '972501234567@s.whatsapp.net';
+  const wiringsOf = async () => {
+    const found = await getMessagingGroupWithAgentCount('whatsapp', JID, 'relay');
+    return { mgId: found!.mg.id, wirings: await getMessagingGroupAgents(found!.mg.id) };
+  };
+
+  it('moves its own wiring, and the channel destination, to the newly named agent', async () => {
+    await post(dm({ agent: 't1' }));
+    const before = await wiringsOf();
+    expect(before.wirings.map((w) => w.agent_group_id)).toEqual(['ag-1']);
+    expect(before.wirings[0].id).toMatch(/^mga-relay-/);
+    expect(await getDestinationByTarget('ag-1', 'channel', before.mgId)).toBeTruthy();
+
+    expect(await post(dm({ id: 'MSG-2', agent: 't2', text: 'now you' }))).toBe(200);
+    const after = await wiringsOf();
+    expect(after.mgId).toBe(before.mgId);
+    expect(after.wirings.map((w) => w.agent_group_id)).toEqual(['ag-2']);
+    expect(after.wirings[0].id).toMatch(/^mga-relay-/);
+    expect(await getDestinationByTarget('ag-1', 'channel', after.mgId)).toBeFalsy();
+    expect(await getDestinationByTarget('ag-2', 'channel', after.mgId)).toBeTruthy();
+    expect(inbound.map((i) => i.message.content)).toMatchObject([{ text: 'hello' }, { text: 'now you' }]);
+  });
+
+  it('leaves a wiring it did not create alone', async () => {
+    await post(dm({ agent: 't1' }));
+    const { mgId, wirings } = await wiringsOf();
+    // The tenant's own wiring next to the relay's: the chat counts as configured.
+    await createMessagingGroupAgent({ ...wirings[0], id: 'mga-manual', agent_group_id: 'ag-2', priority: 1 });
+    await post(dm({ id: 'MSG-2', agent: 'cli-with-t2' }));
+    const ids = (await getMessagingGroupAgents(mgId)).map((w) => w.id).sort();
+    expect(ids).toEqual(['mga-manual', wirings[0].id].sort());
+  });
+
+  it('does not rewire when only a hand-made wiring exists', async () => {
+    await post(dm({ agent: 't1' }));
+    const { mgId, wirings } = await wiringsOf();
+    await deleteMessagingGroupAgent(wirings[0].id);
+    await createMessagingGroupAgent({ ...wirings[0], id: 'mga-manual' });
+    await post(dm({ id: 'MSG-2', agent: 't2' }));
+    expect((await getMessagingGroupAgents(mgId)).map((w) => [w.id, w.agent_group_id])).toEqual([
+      ['mga-manual', 'ag-1'],
+    ]);
+  });
 });
 
 describe('relay outbound (tenant → router)', () => {
@@ -275,6 +435,27 @@ describe('relay outbound (tenant → router)', () => {
     expect(inbound).toHaveLength(1); // the answer did not reach the agent as conversation
   });
 
+  it('lets an ambiguous reply through again when the router refused the clarification', async () => {
+    await post(dm());
+    for (const [questionId, title] of [
+      ['q-1', 'Go?'],
+      ['q-2', 'Deploy?'],
+    ]) {
+      await adapter.deliver('972501234567@s.whatsapp.net', null, {
+        kind: 'chat',
+        content: { type: 'ask_question', questionId, title, question: title, options: ['Yes', 'No'] },
+      });
+    }
+    routerHits = [];
+    routerStatus = 503;
+    expect(await post(dm({ id: 'MSG-9', text: '/yes' }))).toBe(500);
+    routerStatus = 200;
+    expect(await post(dm({ id: 'MSG-9', text: '/yes' }))).toBe(200);
+    expect(routerHits).toHaveLength(2);
+    expect(String(routerHits[1].body.text)).toMatch(/2 requests are waiting[\s\S]*q-1[\s\S]*q-2/);
+    expect(actions).toHaveLength(0);
+  });
+
   it('skips operations it has no wire for (reactions)', async () => {
     const id = await adapter.deliver('1@s.whatsapp.net', null, {
       kind: 'chat',
@@ -337,10 +518,31 @@ describe('relay config', () => {
     expect(cfg?.checkRouter).toBeTypeOf('function');
   });
 
-  it('refuses a non-loopback router url or a bad port', () => {
-    const base = { RELAY_PORT: '20106', RELAY_SECRET: SECRET, RELAY_TENANT: 't1' };
-    expect(() => relayConfigFromEnv({ ...base, RELAY_ROUTER_URL: 'http://10.0.0.1:20006' })).toThrow(/loopback/);
+  const base = { RELAY_PORT: '20106', RELAY_SECRET: SECRET, RELAY_TENANT: 't1', RELAY_ROUTER_USER: 'router' };
+
+  it('accepts only http://127.0.0.1 as the router url (not localhost, which may be ::1)', () => {
+    expect(relayConfigFromEnv({ ...base, RELAY_ROUTER_URL: 'http://127.0.0.1:20007' })?.routerUrl).toBe(
+      'http://127.0.0.1:20007',
+    );
+    for (const url of [
+      'http://localhost:20006',
+      'http://[::1]:20006',
+      'http://10.0.0.1:20006',
+      'https://127.0.0.1:1',
+    ]) {
+      expect(() => relayConfigFromEnv({ ...base, RELAY_ROUTER_URL: url })).toThrow(/127\.0\.0\.1/);
+    }
+  });
+
+  it('refuses a bad port or a missing tenant', () => {
     expect(() => relayConfigFromEnv({ ...base, RELAY_PORT: 'x' })).toThrow(/port/);
-    expect(() => relayConfigFromEnv({ RELAY_PORT: '20106', RELAY_SECRET: SECRET })).toThrow(/RELAY_TENANT/);
+    expect(() => relayConfigFromEnv({ ...base, RELAY_TENANT: undefined })).toThrow(/RELAY_TENANT/);
+  });
+
+  it('fails closed without RELAY_ROUTER_USER instead of sending the secret unchecked', () => {
+    expect(() => relayConfigFromEnv({ ...base, RELAY_ROUTER_USER: undefined })).toThrow(
+      /RELAY_ROUTER_USER is required/,
+    );
+    expect(() => relayConfigFromEnv({ ...base, RELAY_ROUTER_USER: '' })).toThrow(/RELAY_ROUTER_USER is required/);
   });
 });

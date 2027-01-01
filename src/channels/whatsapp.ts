@@ -460,7 +460,7 @@ export function parseWhatsAppMentions(text: string): { text: string; mentions: s
  * `@<phone>` mentions. Code-block regions are passed through untouched so
  * phone-like sequences inside code aren't tagged.
  */
-export function formatWhatsApp(text: string): { text: string; mentions: string[] } {
+function formatWhatsApp(text: string): { text: string; mentions: string[] } {
   const segments = splitProtectedRegions(text);
   const mentions = new Set<string>();
   const out = segments

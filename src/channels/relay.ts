@@ -9,22 +9,33 @@
  *
  * Wire (version 1, JSON):
  *   router → here   POST http://127.0.0.1:<RELAY_PORT>/v1/inbound
- *                   {v:1, id, agent, chat:{kind:'dm'|'group', jid}, sender:{phone, jid, name?}, timestamp, text}
+ *                   {v:1, id, agent, chat:{kind:'dm'|'group', jid}, sender:{phone, jid, name?}, timestamp,
+ *                    text, media?}
  *                   2xx accepted (a repeated id is dropped), 400 bad body/unknown v,
- *                   401 bad secret, 404 unknown agent.
+ *                   401 bad secret, 404 unknown agent, 413 body over 35 MiB.
+ *                   `text` may be "" only when `media` is present. `media` (clawhouse#47)
+ *                   is accepted but not yet saved; see TODO in handleInbound.
  *   here → router   POST <RELAY_ROUTER_URL>/v1/outbound
  *                   {v:1, tenant, chat:{jid}, text, deliveryId?} → 2xx {id}
  *
  * Chats are WhatsApp chats, so the adapter is channelType 'whatsapp' (user
- * ids, formatting, approvals resolve exactly as for a native WhatsApp chat)
- * on its own instance 'relay', so it never collides with a native adapter.
+ * ids, approvals resolve exactly as for a native WhatsApp chat) on its own
+ * instance 'relay', so it never collides with a native adapter.
  *
  * The router is the access gate: a chat reaches this tenant only after the
  * operator mapped it. So on a chat's first message the adapter creates the
- * messaging group ('public') and wires it to the agent the router named. An
- * existing wiring is left alone — the tenant's own configuration wins.
+ * messaging group ('public') and wires it to the agent the router named.
  *
- * Enabled by RELAY_PORT + RELAY_SECRET in .env.
+ * Wirings the adapter creates carry the id prefix `mga-relay-`. When the
+ * router later names a different agent for the chat (the operator remapped it
+ * inside this tenant), the adapter moves the chat: it wires the new agent and
+ * deletes its own old wirings, with their channel destinations. A wiring the
+ * adapter did not create (made with `ncl wirings create`, say) means the
+ * tenant configured the chat itself; then nothing is rewired and the router's
+ * agent name is ignored for that chat. A denied chat stays denied.
+ *
+ * Enabled by RELAY_PORT + RELAY_SECRET in .env; RELAY_TENANT and
+ * RELAY_ROUTER_USER are then required.
  */
 import crypto from 'crypto';
 import fs from 'fs';
@@ -33,19 +44,23 @@ import http from 'http';
 import { readEnvFile } from '../env.js';
 import { log } from '../log.js';
 import { getAgentGroup, getAgentGroupByFolder, getAllAgentGroups } from '../db/agent-groups.js';
+import { getDb, hasTable } from '../db/connection.js';
 import {
   createMessagingGroupAgent,
   createMessagingGroupIfAbsent,
-  getMessagingGroupAgentByPair,
+  deleteMessagingGroupAgent,
+  getMessagingGroupAgents,
   getMessagingGroupWithAgentCount,
 } from '../db/messaging-groups.js';
 import { isUniqueViolation } from '../db/errors.js';
+import { getSessionsByAgentGroup } from '../db/sessions.js';
+import { deleteDestination, getDestinationByTarget } from '../modules/agent-to-agent/db/agent-destinations.js';
 import type { AgentGroup } from '../types.js';
 import { normalizeOptions } from './ask-question.js';
 import { resolveUnknownSenderPolicy, resolveWiringDefaults } from './channel-defaults.js';
 import { registerChannelAdapter } from './channel-registry.js';
+import { formatForWhatsApp } from './relay-format.js';
 import {
-  formatWhatsApp,
   renderAmbiguousReply,
   renderCardText,
   renderQuestionText,
@@ -60,7 +75,9 @@ export const RELAY_INSTANCE = 'relay';
 export const INBOUND_PATH = '/v1/inbound';
 export const OUTBOUND_PATH = '/v1/outbound';
 
-const MAX_BODY = 1024 * 1024;
+// Media rides inline as base64 (clawhouse#47): 25 MiB of file is ~33.4 MiB
+// of base64, plus the rest of the message.
+export const MAX_BODY = 35 * 1024 * 1024;
 const SEEN_MAX = 2000;
 const PENDING_QUESTIONS_MAX = 100;
 
@@ -96,16 +113,21 @@ export function relayConfigFromEnv(env: Record<string, string | undefined>): Rel
   if (!env.RELAY_TENANT) throw new Error('RELAY_TENANT is required with RELAY_PORT');
   const routerUrl = env.RELAY_ROUTER_URL || 'http://127.0.0.1:20006';
   const url = new URL(routerUrl);
-  if (url.protocol !== 'http:' || !['127.0.0.1', 'localhost'].includes(url.hostname)) {
-    throw new Error(`RELAY_ROUTER_URL must be a loopback http URL: ${routerUrl}`);
+  // 127.0.0.1 only: the listener check reads IPv4-reachable sockets, so a name
+  // like `localhost` that may resolve to ::1 would connect past it.
+  if (url.protocol !== 'http:' || url.hostname !== '127.0.0.1') {
+    throw new Error(`RELAY_ROUTER_URL must be http://127.0.0.1:<port>: ${routerUrl}`);
   }
-  const routerUser = env.RELAY_ROUTER_USER;
+  // Without it the secret would go to whoever holds the router port.
+  if (!env.RELAY_ROUTER_USER) {
+    throw new Error('RELAY_ROUTER_USER is required with RELAY_PORT (the user the router runs as)');
+  }
   return {
     port,
     secret: env.RELAY_SECRET,
     routerUrl,
     tenant: env.RELAY_TENANT,
-    checkRouter: routerUser ? procListenerCheck(routerUser) : undefined,
+    checkRouter: procListenerCheck(env.RELAY_ROUTER_USER),
   };
 }
 
@@ -177,12 +199,31 @@ interface RelayInbound {
   sender: { phone: string; jid: string; name?: string };
   timestamp: string;
   text: string;
+  /** clawhouse#47 attachments; only their presence is checked for now. */
+  media?: unknown[];
 }
 
-const isStr = (x: unknown): x is string => typeof x === 'string' && x.length > 0;
+/** Per-field caps, in UTF-16 units. `text` is WhatsApp's own message limit. */
+export const FIELD_MAX = {
+  id: 256,
+  agent: 256,
+  jid: 128,
+  phone: 32,
+  name: 256,
+  timestamp: 40,
+  text: 65_536,
+} as const;
+
+/** A non-empty string of at most `max` units. */
+const isStr = (x: unknown, max: number): x is string => typeof x === 'string' && x.length > 0 && x.length <= max;
+
+// ISO 8601 with a zone, as the router writes it (Date#toISOString).
+const ISO_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,9})?(Z|[+-]\d{2}:\d{2})$/;
+const isTimestamp = (x: unknown): x is string =>
+  isStr(x, FIELD_MAX.timestamp) && ISO_RE.test(x) && !Number.isNaN(Date.parse(x));
 
 /** The parsed message, or the status to answer with. */
-function parseInbound(body: string): RelayInbound | 400 {
+export function parseInbound(body: string): RelayInbound | 400 {
   let m: Record<string, unknown>;
   try {
     m = JSON.parse(body) as Record<string, unknown>;
@@ -193,10 +234,16 @@ function parseInbound(body: string): RelayInbound | 400 {
   if (!m || typeof m !== 'object' || m.v !== 1) return 400;
   const chat = m.chat as Record<string, unknown> | undefined;
   const sender = m.sender as Record<string, unknown> | undefined;
-  if (!isStr(m.id) || !isStr(m.agent) || !isStr(m.timestamp) || typeof m.text !== 'string') return 400;
-  if (!chat || (chat.kind !== 'dm' && chat.kind !== 'group') || !isStr(chat.jid)) return 400;
-  if (!sender || !isStr(sender.phone) || !isStr(sender.jid)) return 400;
-  if (sender.name !== undefined && typeof sender.name !== 'string') return 400;
+  if (!isStr(m.id, FIELD_MAX.id) || !isStr(m.agent, FIELD_MAX.agent) || !isTimestamp(m.timestamp)) return 400;
+  if (m.media !== undefined && (!Array.isArray(m.media) || m.media.length === 0)) return 400;
+  // Empty text only as a media message without a caption.
+  if (typeof m.text !== 'string' || m.text.length > FIELD_MAX.text || (m.text === '' && !m.media)) return 400;
+  if (!chat || (chat.kind !== 'dm' && chat.kind !== 'group') || !isStr(chat.jid, FIELD_MAX.jid)) return 400;
+  if (!sender || typeof sender !== 'object') return 400;
+  if (!isStr(sender.phone, FIELD_MAX.phone) || !isStr(sender.jid, FIELD_MAX.jid)) return 400;
+  if (sender.name !== undefined && (typeof sender.name !== 'string' || sender.name.length > FIELD_MAX.name)) {
+    return 400;
+  }
   const suffix = chat.kind === 'dm' ? '@s.whatsapp.net' : '@g.us';
   if (!chat.jid.endsWith(suffix)) return 400;
   return m as unknown as RelayInbound;
@@ -222,7 +269,35 @@ async function resolveAgent(ref: string): Promise<AgentGroup | undefined> {
 
 const newId = (prefix: string) => `${prefix}-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`;
 
-/** Make sure the chat has a messaging group and, if nothing is wired to it yet, wire it to the agent. */
+/** Wirings this adapter made carry this id prefix; only those it may move. */
+export const RELAY_WIRING_PREFIX = 'mga-relay-';
+export const isRelayWiring = (id: string) => id.startsWith(RELAY_WIRING_PREFIX);
+
+/** Drop the agent's destination row for the chat, if the agent-to-agent module keeps them. */
+async function dropChannelDestination(agentGroupId: string, messagingGroupId: string): Promise<void> {
+  if (!(await hasTable(getDb(), 'agent_destinations'))) return;
+  const row = await getDestinationByTarget(agentGroupId, 'channel', messagingGroupId);
+  if (row) await deleteDestination(agentGroupId, row.local_name);
+}
+
+/** Push an agent's destinations into its sessions' inbound.db, so running containers see the change now. */
+async function projectDestinations(agentGroupId: string): Promise<void> {
+  if (!(await hasTable(getDb(), 'agent_destinations'))) return;
+  const { writeDestinations } = await import('../modules/agent-to-agent/write-destinations.js');
+  for (const session of await getSessionsByAgentGroup(agentGroupId)) {
+    try {
+      await writeDestinations(agentGroupId, session.id);
+    } catch (err) {
+      log.warn('Relay: failed to project destinations', { agentGroupId, sessionId: session.id, err });
+    }
+  }
+}
+
+/**
+ * Make sure the chat has a messaging group wired to the agent the router
+ * named. First contact wires it; a remap moves the adapter's own wiring to
+ * the new agent. A wiring someone else made, or a denied chat, is left alone.
+ */
 async function provision(m: RelayInbound, agent: AgentGroup): Promise<void> {
   const isGroup = m.chat.kind === 'group';
   let found = await getMessagingGroupWithAgentCount(RELAY_CHANNEL_TYPE, m.chat.jid, RELAY_INSTANCE);
@@ -241,28 +316,45 @@ async function provision(m: RelayInbound, agent: AgentGroup): Promise<void> {
     if (!found) throw new Error('messaging group vanished after insert');
   }
   const { mg, agentCount } = found;
-  // A denied chat stays denied; a wired one keeps its wiring.
-  if (mg.denied_at || agentCount > 0) return;
-  if (await getMessagingGroupAgentByPair(mg.id, agent.id)) return;
+  if (mg.denied_at) return;
+  const wirings = agentCount > 0 ? await getMessagingGroupAgents(mg.id) : [];
+  if (wirings.some((w) => w.agent_group_id === agent.id)) return;
+  // The tenant wired this chat itself: its configuration wins.
+  if (wirings.some((w) => !isRelayWiring(w.id))) return;
+
   const engage = resolveWiringDefaults(RELAY_INSTANCE, isGroup, agent.name, RELAY_CHANNEL_TYPE);
   try {
-    await createMessagingGroupAgent({
-      id: newId('mga'),
-      messaging_group_id: mg.id,
-      agent_group_id: agent.id,
-      engage_mode: engage.engage_mode,
-      engage_pattern: engage.engage_pattern,
-      sender_scope: 'all',
-      ignored_message_policy: 'drop',
-      session_mode: engage.session_mode,
-      priority: 0,
-      threads: engage.threads,
-      created_at: new Date().toISOString(),
+    await getDb().transaction(async () => {
+      await createMessagingGroupAgent({
+        id: newId(RELAY_WIRING_PREFIX.slice(0, -1)),
+        messaging_group_id: mg.id,
+        agent_group_id: agent.id,
+        engage_mode: engage.engage_mode,
+        engage_pattern: engage.engage_pattern,
+        sender_scope: 'all',
+        ignored_message_policy: 'drop',
+        session_mode: engage.session_mode,
+        priority: 0,
+        threads: engage.threads,
+        created_at: new Date().toISOString(),
+      });
+      // A remap: the chat leaves the agents it was on.
+      for (const old of wirings) {
+        await deleteMessagingGroupAgent(old.id);
+        await dropChannelDestination(old.agent_group_id, mg.id);
+      }
     });
-    log.info('Relay: wired chat to agent', { jid: m.chat.jid, agent: agent.id });
   } catch (err) {
     if (!isUniqueViolation(err)) throw err;
+    return;
   }
+  if (wirings.length === 0) {
+    log.info('Relay: wired chat to agent', { jid: m.chat.jid, agent: agent.id });
+    return;
+  }
+  const from = wirings.map((w) => w.agent_group_id);
+  log.info('Relay: router remapped chat, rewired', { jid: m.chat.jid, from, agent: agent.id });
+  for (const id of [agent.id, ...from]) await projectDestinations(id);
 }
 
 // --- The adapter ----------------------------------------------------------
@@ -333,13 +425,25 @@ export function createRelayAdapter(cfg: RelayConfig): RelayAdapter {
     if (!agent) return 404;
     if (!markSeen(m.id)) return 200;
     try {
-      const run = provisioning.then(() => provision(m, agent));
-      provisioning = run.catch(() => undefined);
-      await run;
+      return await deliverInbound(m, agent);
     } catch (err) {
-      seen.delete(m.id); // let the router's retry through
+      seen.delete(m.id); // not delivered: let the router's retry through
       throw err;
     }
+  }
+
+  async function deliverInbound(m: RelayInbound, agent: AgentGroup): Promise<number> {
+    const run = provisioning.then(() => provision(m, agent));
+    provisioning = run.catch(() => undefined);
+    await run;
+
+    // TODO(clawhouse#47): save m.media into the session inbox and pass it on
+    // as attachments. Until then media is dropped and only its caption goes on.
+    if (m.text === '') {
+      log.info('Relay: media without caption, not delivered yet (clawhouse#47)', { id: m.id, jid: m.chat.jid });
+      return 200;
+    }
+    if (m.media) log.info('Relay: media dropped, caption delivered (clawhouse#47)', { id: m.id, jid: m.chat.jid });
 
     // A reply to a pending question is an answer, not conversation.
     const reply = resolveQuestionReply(m.text, m.chat.jid, undefined, pendingQuestions.values());
@@ -451,7 +555,7 @@ export function createRelayAdapter(cfg: RelayConfig): RelayAdapter {
         }
         const options = normalizeOptions(content.options as never);
         const text = renderQuestionText(questionId, title, content.question as string, options);
-        const msgId = await sendToRouter(platformId, formatWhatsApp(text).text, message.deliveryId);
+        const msgId = await sendToRouter(platformId, formatForWhatsApp(text), message.deliveryId);
         pendingQuestions.set(questionId, { questionId, chatJid: platformId, title, options, messageId: msgId });
         if (pendingQuestions.size > PENDING_QUESTIONS_MAX) {
           pendingQuestions.delete(pendingQuestions.keys().next().value!);
@@ -483,7 +587,7 @@ export function createRelayAdapter(cfg: RelayConfig): RelayAdapter {
         log.warn('Relay: outbound message has no text to send — skipping', { platformId, type: content.type });
         return undefined;
       }
-      return sendToRouter(platformId, formatWhatsApp(text).text, message.deliveryId);
+      return sendToRouter(platformId, formatForWhatsApp(text), message.deliveryId);
     },
   };
 }
